@@ -34,6 +34,37 @@ class NativeWorkerStartupTest(TestCase):
             self.assertEqual(process.returncode, 23, process.stderr)
 
 
+class WorkingOutputTest(TestCase):
+    def test_omitted_output_is_managed_and_discard_removes_only_the_copy(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory).resolve() / "scratch"
+            folder.mkdir()
+            managed = set()
+
+            def open_document(path):
+                Path(path).write_bytes(b"working")
+                return {"working_path": path}
+
+            with patch.object(native_worker, "mkdtemp", return_value=str(folder)):
+                opened = native_worker.open_with_output(open_document, None, managed)
+            path = Path(opened["temporary_working_copy"])
+            self.assertEqual(path.parent, folder)
+            self.assertEqual(path, Path(opened["working_path"]))
+            final = folder / "final.png"
+            final.write_bytes(b"final")
+            self.assertTrue(native_worker.discard_managed_copy(path, managed))
+            self.assertFalse(path.exists())
+            self.assertTrue(final.exists())
+
+    def test_explicit_output_keeps_existing_path_and_ownership(self):
+        open_document = Mock(return_value={"working_path": "output.ms14"})
+        managed = set()
+        opened = native_worker.open_with_output(open_document, "output.ms14", managed)
+        open_document.assert_called_once_with("output.ms14")
+        self.assertNotIn("temporary_working_copy", opened)
+        self.assertFalse(native_worker.discard_managed_copy(Path("output.ms14"), managed))
+
+
 class NativeProfileTest(TestCase):
     def setUp(self):
         self.install = Path("verified-install").resolve()
@@ -95,6 +126,29 @@ class BitmapExportTest(TestCase):
         waiting = {"ready": False, "state": 1}
         self.call.side_effect = [{"content_bounds": self.bounds}, waiting]
         self.assertIs(render_bitmap(self.call, "exportInteractiveImage", self.args), waiting)
+
+    def test_inline_preview_fits_content_and_removes_rendered_file(self):
+        def export(path, *_):
+            Path(path).write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {"path": path, "width": 1, "height": 1}
+
+        exporter = Mock(side_effect=export)
+        result = native_worker.export_schematic_image(
+            exporter, None, False, 96, 1.0, None, None, 18, False, False,
+        )
+        path, _, _, _, _, fit_content, *_ = exporter.call_args.args
+        self.assertTrue(fit_content)
+        self.assertFalse(Path(path).exists())
+        self.assertEqual(result.structured_content, {"width": 1, "height": 1})
+        self.assertEqual(result.content[0].data, "iVBORw0KGgo=")
+
+    def test_existing_image_export_keeps_path_and_default_crop(self):
+        exporter = Mock(return_value={"path": "export.png"})
+        result = native_worker.export_schematic_image(
+            exporter, "export.png", False, 96, 1.0, None, None, 18, False, False,
+        )
+        exporter.assert_called_once_with("export.png", False, 96, 1.0, None, False, 18, False, False)
+        self.assertEqual(result, exporter.return_value)
 
 
 class PowerLabelLayoutTest(TestCase):

@@ -37,6 +37,11 @@ async def fake_backend(role: str, stop_on_call: bool, omit: str, wait_for: str, 
             while not marker.exists():
                 await asyncio.sleep(0.02)
         calls.append(params.name)
+        if params.name == "native_export_image" and not params.arguments.get("output_path"):
+            return types.CallToolResult(
+                content=[types.ImageContent(type="image", mime_type="image/png", data="iVBORw0KGgo=")],
+                structured_content={"width": 1, "height": 1},
+            )
         return types.CallToolResult(content=[], structured_content={"calls": calls})
 
     async def ping(_context, _params):
@@ -92,6 +97,27 @@ async def gateway(*, missing=None, crashes=None, omit=None, waits=None, close_on
 
 
 class BackendIsolationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_delivery_guidance_is_visible_to_tools_only_clients(self):
+        async with gateway() as session:
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            for name in ("native_create_circuit", "native_open_copy", "native_save_copy",
+                         "native_save_source", "native_export_image", "native_apply_layout_plan"):
+                with self.subTest(tool=name):
+                    description = tools[name].description
+                    self.assertIn("one task-scoped temporary working copy", description)
+                    self.assertIn("Keep that filename on later revisions", description)
+                    self.assertIn("remove task-owned temporary files", description)
+            self.assertIn("review the complete drawing", tools["native_check_layout"].description)
+
+    async def test_gateway_preserves_inline_schematic_content(self):
+        async with gateway() as session:
+            preview = await session.call_tool("native_export_image", {})
+            picture, = preview.content
+            self.assertEqual((picture.type, picture.mime_type, picture.data), ("image", "image/png", "iVBORw0KGgo="))
+            self.assertEqual(preview.structured_content, {"width": 1, "height": 1})
+            explicit = await session.call_tool("native_export_image", {"output_path": "drawing.png"})
+            self.assertEqual(explicit.structured_content["calls"], ["native_export_image"] * 2)
+
     async def test_missing_com_keeps_native_and_blocks_handoff_before_mutation(self):
         async with gateway(missing="com") as session:
             listed = {tool.name for tool in (await session.list_tools()).tools}

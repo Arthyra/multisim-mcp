@@ -2,14 +2,19 @@
 
 [简体中文](README.md) · **English**
 
-An unofficial local MCP integration for NI Multisim. It lets an AI assistant edit schematics, control interactive simulation, and check circuits against measured results.
+An unofficial local MCP integration for NI Multisim, focused on helping AI assistants produce clean, readable schematic wiring. It supports native project editing, interactive simulation, and numerical analysis.
 
 [Open the quick-start guide](QUICKSTART.md#english)
 
-## What you can do
+## Schematic routing
 
-- **Draw and inspect schematics.** Find specific parts in the Multisim master database, place and wire them, and save an editable `.ms14`. Use the native netlist to check electrical connections, inspect layout collisions separately, and export a schematic image when needed.
-- **Lay out and route an entire schematic.** Infer component groups from native connectivity, or define groups and lock parts in place. Compare placements, shared routing corridors, and supply rails. Review the plan before applying it, then verify terminal connectivity and check for new layout issues. Export before-and-after images at the same scale. See [schematic layout and routing](QUICKSTART.md#schematic-layout-and-routing).
+- **Plan placement from pin connections.** Whole-sheet planning can infer component groups from native connectivity or use groups and locked positions you specify. It compares placements and routing corridors to reduce bends, crossings, and tight parallel runs.
+- **Share a trunk within a net.** New wires and native branch junctions can be created in one edit. For existing circuits, local rerouting can include neighboring wires that cross, overlap, or run too close for long stretches.
+- **Preview and verify the edit.** Compare candidates on one working copy, then verify pin-to-net assignments and check for collisions after applying a plan. Export before-and-after images at the same scale when needed. See [schematic layout and routing](QUICKSTART.md#schematic-layout-and-routing).
+
+## Native editing and simulation
+
+- **Edit schematics.** Look up and place specific parts from the Multisim master database, save an editable `.ms14`, and verify electrical connectivity using the native netlist.
 - **Check a digital truth table.** Run interactive simulation in Multisim (press F5 to start it manually), set each switch combination, and compare live indicators with expected values after a specified simulated interval. The tool then restores the original switches.
 - **Measure voltages and read waveforms.** Use Native first for DC operating-point, transient, and AC analysis. Hand the saved circuit to COM for a COM-specific capability, a cross-check, or an explicit request. The gateway verifies that both backends use the same file.
 

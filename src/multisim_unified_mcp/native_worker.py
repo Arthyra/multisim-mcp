@@ -2,15 +2,64 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from functools import cache
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Literal
 
 
 NATIVE_VERSION = "0.5.2"
 INTERACT_SHA256 = "68a99100ed189486f72fbe06c9aa92ab21b20f8ce0d72d3c51b9aa2093fca3f6"
 SIM_SERVER = re.compile(r'(?:^|\s)"?/simserver(?=[:\s"]|$)', re.IGNORECASE)
+
+
+def open_with_output(open_document, output_path, managed_copies):
+    """Give omitted outputs an isolated location outside the user's project."""
+    if output_path:
+        return open_document(output_path)
+    path = Path(mkdtemp(prefix="multisim-mcp-")).resolve() / "working.ms14"
+    try:
+        result = open_document(str(path))
+    except Exception:
+        if not path.exists() and not any(path.parent.iterdir()):
+            path.parent.rmdir()
+        raise
+    managed_copies.add(path)
+    return {**result, "temporary_working_copy": str(path)}
+
+
+def discard_managed_copy(path, managed_copies):
+    """Remove only the implicit working file and its directory if empty."""
+    if path not in managed_copies:
+        return False
+    path.unlink(missing_ok=True)
+    managed_copies.remove(path)
+    if not any(path.parent.iterdir()):
+        path.parent.rmdir()
+    return True
+
+
+def export_schematic_image(export_image, output_path, overwrite, dpi, scale, region,
+                           fit_content, padding, show_frame, show_grid):
+    """Use the native exporter for both file export and transient MCP previews."""
+    if fit_content is None:
+        fit_content = output_path is None and region is None
+    options = (overwrite, dpi, scale, region, fit_content, padding, show_frame, show_grid)
+    if output_path is not None:
+        return export_image(output_path, *options)
+
+    from mcp.types import CallToolResult, ImageContent
+
+    with TemporaryDirectory(prefix="multisim-mcp-preview-") as directory:
+        png = Path(directory) / "schematic.png"
+        metadata = export_image(str(png), *options)
+        data = b64encode(png.read_bytes()).decode("ascii")
+    return CallToolResult(
+        content=[ImageContent(type="image", mime_type="image/png", data=data)],
+        structured_content={key: value for key, value in metadata.items() if key != "path"},
+    )
 
 
 def reuse_editor_views(script):
@@ -198,6 +247,7 @@ def main() -> None:
     )
 
     layout_plans = {}
+    managed_copies = set()
 
     if __version__ != NATIVE_VERSION:
         raise RuntimeError(f"The native worker requires multisim-native-mcp {NATIVE_VERSION}")
@@ -274,7 +324,78 @@ def main() -> None:
             ))
         return result, state
 
+    server.server.remove_tool("native_open_copy")
+    server.server.remove_tool("native_create_circuit")
+    server.server.remove_tool("native_close_copy")
+    server.server.remove_tool("native_save_copy")
+
+    @server.server.tool()
+    @server.checked
+    def native_open_copy(source_path: str, output_path: str | None = None, include_parameters: bool = False) -> dict:
+        """Open a comparison copy. Omit output_path for a system-temp working file. An explicit output_path must be an unused absolute .ms14 path. Results include the working path and circuit state."""
+        host = server.host
+        with host.lock:
+            opened = open_with_output(lambda path: host.open_copy(source_path, path), output_path, managed_copies)
+            return {**opened, "state": host.call("circuitState", {"include_parameters": include_parameters})}
+
+    @server.server.tool()
+    @server.checked
+    def native_create_circuit(output_path: str | None = None, title: str = "Circuit") -> dict:
+        """Create a native .ms14 design. Omit output_path for a working file in the system temp directory, or give an unused absolute path for an intended deliverable."""
+        host = server.host
+        with host.lock:
+            opened = open_with_output(lambda path: host.create(title, path), output_path, managed_copies)
+            return {**opened, "state": host.call("circuitState")}
+
+    @server.server.tool()
+    @server.checked
+    def native_save_copy(output_path: str, overwrite: bool = False,
+                         allow_off_page: bool = False, verify: bool = True) -> dict:
+        """Save to an explicit absolute .ms14 path while stopped. In direct mode the saved file becomes the active document and replaces a gateway-managed scratch file. Comparison mode keeps its working copy. Reopen verification is enabled by default."""
+        host = server.host
+        with host.lock:
+            previous = host.working
+            result = host.save_copy(output_path, overwrite, allow_off_page, verify)
+            if previous in managed_copies and previous != host.working:
+                result["temporary_working_copy_removed"] = discard_managed_copy(previous, managed_copies)
+            return result
+
+    @server.server.tool()
+    @server.checked
+    def native_close_copy(save_changes: bool = True, discard_copy_path: str | None = None) -> dict:
+        """Finish the Native session. Pass save_changes=false with the exact discard_copy_path to close a scratch tab. If the gateway chose that temporary path, it also removes the working file. Paths supplied by the client are kept. Normal close preserves the file for reuse or COM handoff."""
+        host = server.host
+        with host.lock:
+            if discard_copy_path is None:
+                return host.finish(save_changes)
+            copy = Path(discard_copy_path)
+            if (save_changes or not copy.is_absolute() or copy.suffix.lower() != '.ms14'
+                    or host.working is None or copy.resolve() != host.working):
+                raise ValueError('Use save_changes=false and the exact active working copy path')
+            if host.interactive_status()['state_name'] in ('running', 'paused'):
+                raise ValueError('Stop interactive simulation before discarding the working copy')
+            if host.owned:
+                projects = host.call('projects')['projects']
+                if len(projects) != 1 or Path(projects[0]['path']).resolve() != copy.resolve():
+                    raise ValueError('The owned editor must contain only the working copy')
+            else:
+                host.call('discardWorkingDocument', {'path': str(copy.resolve())})
+            result = host.finish(False)
+            return {**result, 'document_closed': True,
+                    'temporary_working_copy_removed': discard_managed_copy(copy.resolve(), managed_copies)}
+
     server.server.remove_tool("native_get_circuit_state")
+    server.server.remove_tool("native_export_image")
+
+    @server.server.tool()
+    @server.checked
+    def native_export_image(output_path: str | None = None, overwrite: bool = False, dpi: int = 96,
+                            scale: float = 1., region: dict[str, int] | None = None,
+                            fit_content: bool | None = None, padding: int = 18,
+                            show_frame: bool = False, show_grid: bool = False) -> dict:
+        """View the native schematic as a PNG in the tool response. Omit output_path for a temporary preview; by default it fits the whole drawing. Pass a region to inspect a detail. Set output_path to export a PNG/BMP file with the original export options."""
+        return export_schematic_image(server.host.export_image, output_path, overwrite, dpi, scale,
+                                      region, fit_content, padding, show_frame, show_grid)
 
     @server.server.tool()
     @server.checked
@@ -312,14 +433,20 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_check_layout() -> dict:
-        """Check endpoints, collisions, minimum symbol clearance, distant power labels and collinear wire overlaps. Symbol clearance includes wires along the body of their own attached component. Use native_simplify_branches for shared routes and separate distinct overlapping routes."""
+        """Check endpoints, collisions, overlaps, tight parallel tracks and clusters of crossings. Single-pin alignment hints identify parts that can be moved to remove lead bends."""
         from multisim_native_mcp.layout import check_layout, intersects
-        from multisim_unified_mcp.wiring import label_move_hints, wire_body_clearance_issues, wire_overlaps
+        from multisim_unified_mcp.wiring import (
+            crossing_cluster_issues, label_move_hints, pin_alignment_hints, repeated_crossing_issues, wire_body_clearance_issues,
+            wire_overlaps, wire_spacing_issues,
+        )
 
         data = server.host.call("layoutWithPowerSymbols")
         result = check_layout(data["components"], data["wires"])
         warnings = distant_power_labels(data["components"], data["wires"], data["page"], intersects)
         warnings.extend(wire_overlaps(data["wires"]))
+        warnings.extend(wire_spacing_issues(data["wires"]))
+        warnings.extend(repeated_crossing_issues(data["wires"]))
+        warnings.extend(crossing_cluster_issues(data["wires"]))
         crossings = {(issue['wire'], issue['component']) for issue in result['issues']
                      if issue['kind'] == 'wire_crosses_component'}
         warnings.extend(issue for issue in wire_body_clearance_issues(data['components'], data['wires'], intersects)
@@ -330,12 +457,15 @@ def main() -> None:
         result["label_move_hints"] = label_move_hints(
             {**data, "page": {"bounds": data["page"]}}, result["issues"], intersects
         )
+        single_pin = {part['id'] for part in data['components'] if len(part['pins']) == 1 and not part.get('power_symbol')}
+        result['pin_alignment_hints'] = pin_alignment_hints({**data, 'page': {'bounds': data['page']}}, single_pin)
         return result
 
     @server.server.tool()
     @server.checked
-    def native_simplify_branches(wire_ids: list[str] | None = None, apply: bool = False) -> dict:
-        """Preview factoring same-direction fan-out segments into native junctions and one trunk. Skip user-named wires, off-grid junctions, and points occupied by another connector network. apply=true performs one undoable edit, verifies visible terminal groups, and does not save."""
+    def native_simplify_branches(wire_ids: list[str] | None = None, apply: bool = False,
+                                 rebuild_network: bool = False) -> dict:
+        """Preview factoring shared fan-out segments. Set rebuild_network=true and pass one wire ID to preview a new shared trunk for its full visible network. User-named wires are preserved. apply=true uses an undoable edit, verifies terminal groups, and does not save."""
         from multisim_unified_mcp.wiring import plan_shared_trunks, terminal_groups
 
         with server.host.lock:
@@ -345,6 +475,22 @@ def main() -> None:
                 missing = requested - {wire["id"] for wire in state["wires"]}
                 if missing:
                     raise ValueError(f"Unknown wire IDs: {', '.join(sorted(missing))}")
+            if rebuild_network:
+                from multisim_native_mcp.layout import check_layout, intersects
+                from multisim_unified_mcp.network_routing import plan_network_trunk
+
+                if requested is None or len(requested) != 1:
+                    raise ValueError('Select one wire ID to rebuild its network')
+                plan = plan_network_trunk(state, next(iter(requested)), intersects)
+                operations = plan.pop('operations', [])
+                if apply and operations:
+                    before = server.host.call('circuitState')
+                    result = apply_reviewed_layout(
+                        server.host, (layout_identity(server.host, before), operations, terminal_groups(before['wires'])),
+                        check_layout, intersects, service.NativeEditError,
+                    )
+                    return {**plan, **result}
+                return {**plan, 'applied': False}
             changes, operations = plan_shared_trunks(state, requested)
             applied = bool(apply and operations)
             if applied:
@@ -433,10 +579,11 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_plan_local_routing(wire_ids: list[str] | None = None, component_refs: list[str] | None = None,
-                                  apply: bool = False) -> dict:
-        """Compare combinations for 2–16 nearby wires, with all pins and junctions fixed. Select explicit wire_ids or the wires incident on component_refs. Returns up to three improvements with local intersection, clearance, bend and length totals. apply=true applies the best combination as an undoable batch without saving."""
+                                  apply: bool = False, include_neighbors: bool = False) -> dict:
+        """Compare routes for 1–16 nearby wires, with all pins and junctions fixed. Select wire_ids or wires incident on component_refs. include_neighbors also considers wires that cross or run too close to the selection. Compare intersections, symbol and track spacing, bends and length. apply=true applies the best combination as an undoable batch without saving."""
         from multisim_native_mcp.layout import intersects
-        from multisim_unified_mcp.wiring import plan_local_routing, terminal_groups
+        from multisim_unified_mcp.sheet_routing import competing_wires, shared_channel_options
+        from multisim_unified_mcp.wiring import plan_local_routing, repeated_crossing_issues, terminal_groups
 
         if bool(wire_ids) == bool(component_refs):
             raise ValueError("Select wire_ids or component_refs")
@@ -452,7 +599,22 @@ def main() -> None:
                     wire[key].get('ref') in requested for key in ('source', 'target'))}
             else:
                 selected = set(wire_ids or ())
-            result = plan_local_routing(state, intersects, selected)
+            if include_neighbors and 0 < len(selected) < 16:
+                selected |= competing_wires(state, selected)
+            if include_neighbors and 1 <= len(selected) <= 16 and selected <= {w['id'] for w in state['wires']}:
+                result = plan_local_routing(state, intersects, selected,
+                                            extra_routes=shared_channel_options(state, selected),
+                                            preserve_parallel_spacing=True)
+            else:
+                result = plan_local_routing(state, intersects, selected)
+                if result['baseline']['repeated_crossings'] and any(
+                    selected.intersection(issue['wire_ids']) for issue in repeated_crossing_issues(state['wires'])
+                ):
+                    result = plan_local_routing(state, intersects, selected,
+                                                extra_routes=shared_channel_options(state, selected),
+                                                preserve_parallel_spacing=True)
+            if include_neighbors:
+                result['selected_wire_ids'] = sorted(selected)
             if not apply or not result['alternatives']:
                 return {**result, 'applied': False}
             host.batch([{'operation':'route_wire', 'arguments':change}
@@ -507,24 +669,41 @@ def main() -> None:
 
     @server.server.tool()
     @server.checked
-    def native_plan_local_placement(movable_refs: list[str], movable_junction_ids: list[str] | None = None,
+    def native_plan_local_placement(movable_refs: list[str] | None = None, movable_junction_ids: list[str] | None = None,
                                     wire_ids: list[str] | None = None,
-                                    candidates: dict[str, dict[str, tuple[int,int]]] | None = None) -> dict:
-        """Preview joint placement and routing for 1–3 movable parts. Wires attached to them or unlocked junctions form the scope; wire_ids can add stationary-end wires. Compare with fixed placement. Returned candidate plan IDs can be applied with native_apply_layout_plan."""
+                                    candidates: dict[str, dict[str, tuple[int,int]]] | None = None,
+                                    fixed_refs: list[str] | None = None) -> dict:
+        """Preview joint placement and routing for 1–3 movable parts. Pass only wire_ids from a crowded crossing region to infer movable feeders and nearby junctions. fixed_refs locks parts in that mode. With explicit movable_refs, wire_ids can add stationary-end wires. Compare with fixed placement. Apply a reviewed candidate with native_apply_layout_plan."""
         from multisim_native_mcp.layout import intersects, orthogonal_path
+        from multisim_unified_mcp.sheet_layout import sheet_unit_references
+        from multisim_unified_mcp.sheet_routing import crossing_placement_candidates, rank_crossing_placements
         from multisim_unified_mcp.wiring import plan_local_placement, terminal_groups
 
         host = server.host
         with host.lock:
-            state = host.call('circuitState')
+            original = host.call('circuitState')
+            state, component_ids = sheet_unit_references(original)
+            inferred = movable_refs is None
+            if inferred:
+                if candidates is not None or movable_junction_ids is not None:
+                    raise ValueError('Provide movable_refs with explicit moves or junctions')
+                movable_refs, movable_junction_ids, candidates = crossing_placement_candidates(
+                    state, set(wire_ids or ()), set(fixed_refs or ()))
+                if not movable_refs:
+                    return {'recommended': None, 'reason': 'No movable feeder fits the selected wire scope'}
+            elif fixed_refs:
+                raise ValueError('Use fixed_refs when inferring movable parts from wire_ids')
             result = plan_local_placement(state,intersects,orthogonal_path,movable_refs,movable_junction_ids or (),
                                           wire_ids or (),candidates)
-            identity = layout_identity(host,state)
-            expected = terminal_groups(state['wires'])
+            if inferred:
+                result.update(movable_refs=movable_refs, movable_junction_ids=movable_junction_ids)
+                rank_crossing_placements(state, result)
+            identity = layout_identity(host,original)
+            expected = terminal_groups(original['wires'])
             for candidate in [result['fixed'],*result['candidates']]:
                 if 'routes' not in candidate:
                     continue
-                operations = placement_operations(state, {**candidate, 'moves': candidate.get('moves', {})})
+                operations = placement_operations(state, {**candidate, 'moves': candidate.get('moves', {})}, component_ids)
                 candidate['plan_id'] = register_layout_plan(layout_plans,identity,operations,expected)
             return result
 
@@ -532,27 +711,46 @@ def main() -> None:
     @server.checked
     def native_plan_sheet_layout(blocks: dict[str, list[str]] | None = None, fixed_refs: list[str] | None = None,
                                  canvas: tuple[int, int] | None = None,
-                                 supply_load_pins: dict[str, str] | None = None) -> dict:
-        """Preview whole-sheet placement and wiring on a working copy. Supply functional blocks, or omit blocks to infer aligned connected groups. Compare block spacing, terminal alignment, and joint routing of competing wires. Fixed refs keep their positions. Canvas is optionally [width,height]. Supply load pins can share an existing same-net rail. Review and apply the returned plan_id with native_apply_layout_plan."""
+                                 supply_load_pins: dict[str, str] | None = None,
+                                 planned_nets: dict[str, list[tuple[str, str]]] | None = None,
+                                 wire_planned_nets: bool = False) -> dict:
+        """Preview whole-sheet placement and wiring on a working copy. Before wiring, pass planned_nets as {name: [[ref, pin], ...]} with the driving pin first. Preview straight and staggered placements and the paths for each planned net. By default the plan moves parts and preserves existing connections. With wire_planned_nets=true, the plan also connects the free pins, sharing routes at native junctions. Use visible unit labels such as U1A and fixed_refs to lock parts."""
         from multisim_native_mcp.layout import check_layout, intersects, orthogonal_path
-        from multisim_unified_mcp.sheet_layout import infer_layout_blocks, plan_sheet_layout
+        from multisim_unified_mcp.network_routing import planned_network_operations
+        from multisim_unified_mcp.prewire_layout import plan_unwired_sheet
+        from multisim_unified_mcp.sheet_layout import (
+            infer_layout_blocks, plan_sheet_layout, sheet_canvas, sheet_unit_references,
+        )
         from multisim_unified_mcp.wiring import plan_parallel_trunk, preview_route_state, terminal_groups
 
         host = server.host
         with host.lock:
-            state = host.call('circuitState')
+            if wire_planned_nets and not planned_nets:
+                raise ValueError('wire_planned_nets requires planned_nets')
+            original = host.call('circuitState')
+            state, component_ids = sheet_unit_references(original)
             inferred = blocks is None
             if inferred:
                 blocks, power_refs = infer_layout_blocks(state)
                 fixed_refs = sorted(set(fixed_refs or ()) | set(power_refs))
-            result, resize = plan_sheet_layout(state, blocks, fixed_refs or (), canvas, intersects,
-                                               orthogonal_path, check_layout)
+            if planned_nets is not None:
+                if supply_load_pins is not None:
+                    raise ValueError('Use planned_nets for free pins and supply_load_pins for an existing rail')
+                expanded, resize = sheet_canvas(state, canvas)
+                refs = {ref for members in blocks.values() for ref in members}
+                if (refs | set(fixed_refs or ())) - {part['ref'] for part in state['components']}:
+                    raise ValueError('Use unambiguous component references from the active sheet')
+                result = plan_unwired_sheet(expanded, planned_nets, refs - set(fixed_refs or ()), intersects,
+                                            orthogonal_path, check_layout, blocks=blocks)
+            else:
+                result, resize = plan_sheet_layout(state, blocks, fixed_refs or (), canvas, intersects,
+                                                   orthogonal_path, check_layout)
             result.update(blocks=blocks, fixed_refs=fixed_refs or [], blocks_inferred=inferred)
             candidates = {candidate['name']: candidate for candidate in result['candidates']}
-            branch_state = host.call('branchState') if supply_load_pins else None
+            branch_state = sheet_unit_references(host.call('branchState'))[0] if supply_load_pins else None
             for name in result['ranked']:
                 candidate = candidates[name]
-                operations = placement_operations(state, candidate)
+                operations = placement_operations(state, candidate, component_ids)
                 if resize:
                     operations.insert(0, resize)
                 if branch_state is not None:
@@ -564,8 +762,20 @@ def main() -> None:
                         continue
                     operations.extend(supply.pop('operations'))
                     candidate['supply'] = supply
+                expected = terminal_groups(original['wires'])
+                if wire_planned_nets:
+                    projected = preview_route_state(expanded, candidate['moves'], {}, candidate['routes'])
+                    try:
+                        wiring, new_groups = planned_network_operations(projected, candidate['planned_routes'])
+                    except ValueError as exc:
+                        candidate['wiring_reason'] = str(exc)
+                        continue
+                    operations.extend(wiring)
+                    expected |= new_groups
+                    candidate['planned_net_count'] = len(new_groups)
+                    candidate['planned_native_junctions'] = sum(edit['operation'] == 'split_wire' for edit in wiring)
                 candidate['plan_id'] = register_layout_plan(
-                    layout_plans, layout_identity(host, state), operations, terminal_groups(state['wires']))
+                    layout_plans, layout_identity(host, original), operations, expected)
                 result['recommended'] = name
                 break
             else:

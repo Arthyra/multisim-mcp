@@ -1,12 +1,40 @@
 """Plan block translations and reroute their connections on a complete sheet."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import combinations
 from statistics import median
 
 from .layout_workflow import checked_layout_issues
 from .sheet_routing import compact_corridors, routing_neighborhoods, shared_channel_options
-from .wiring import PLACEMENT_METRICS, compare_placements, pin_exit, plan_local_routing, preview_route_state, terminal_groups
+from .wiring import (
+    PLACEMENT_METRICS, compare_placements, pin_alignment_hints, pin_exit, plan_local_routing,
+    preview_route_state, terminal_groups,
+)
+
+
+def sheet_unit_references(state):
+    """Keep unique references and disambiguate shared packages by their native units."""
+    parts = state['components']
+    counts = Counter(part['ref'] for part in parts)
+    if not any(count > 1 for count in counts.values()):
+        return state, {}
+    aliases = {}
+    for part in parts:
+        if counts[part['ref']] > 1:
+            label = next((entry['text'] for entry in part.get('labels', ())
+                          if entry['kind'] == 'reference' and entry.get('text')), part['ref'])
+            aliases[part['id']] = label
+    used = Counter(aliases.values())
+    references = {ident: label if used[label] == 1 and label not in counts else ident
+                  for ident, label in aliases.items()}
+
+    def with_reference(item, ident):
+        return {**item, 'ref': references[ident]} if ident in references else item
+
+    return {**state, 'components': [with_reference(part, part['id']) for part in parts],
+            'wires': [{**wire, **{key: with_reference(wire[key], wire[key].get('component_id'))
+                                  for key in ('source', 'target')}} for wire in state['wires']]}, {
+                alias: ident for ident, alias in references.items()}
 
 
 def infer_layout_blocks(state):
@@ -246,9 +274,7 @@ def spacing_trials(state, blocks, fixed_refs):
     return list(by_parts.values())[:8]
 
 
-def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_path, check_layout):
-    proposals = block_proposals(state, blocks, fixed_refs)
-    baseline_issues = checked_layout_issues(state, check_layout, intersects)
+def sheet_canvas(state, canvas):
     expanded = state
     sheet_edit = None
     if canvas:
@@ -261,6 +287,17 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                       'bottom': page['bounds']['top'] + height}
             expanded = {**state, 'page': {**page, 'width': width, 'height': height, 'bounds': bounds}}
             sheet_edit = {'operation': 'sheetSize', 'arguments': {'width': width, 'height': height}}
+    return expanded, sheet_edit
+
+
+def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_path, check_layout):
+    proposals = block_proposals(state, blocks, fixed_refs)
+    movable = {ref for refs in blocks.values() for ref in refs} - set(fixed_refs)
+    single_pin = {part['ref'] for part in state['components'] if len(part['pins']) == 1 and part['ref'] in movable}
+    proposals.extend({'name': f"{hint['ref']}:align_lead", 'moves': {hint['ref']: (hint['dx'], hint['dy'])}}
+                     for hint in pin_alignment_hints(state, single_pin))
+    baseline_issues = checked_layout_issues(state, check_layout, intersects)
+    expanded, sheet_edit = sheet_canvas(state, canvas)
 
     compared = compare_placements(expanded, proposals, intersects, orthogonal_path)
     baseline = compared['baseline']
@@ -286,7 +323,8 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
         if 'metrics' not in candidate or 'reason' in candidate:
             return False
         metrics = candidate['metrics']
-        return (all(metrics[key] <= baseline[key] for key in (*PLACEMENT_METRICS[:4], 'point_contacts', 'label_contacts'))
+        return (all(metrics[key] <= baseline[key] for key in (*PLACEMENT_METRICS[:4], 'point_contacts',
+                                                             'label_contacts', 'parallel_crowding', 'repeated_crossings'))
                 and (metrics['bends'] <= baseline['bends'] or (
                     metrics['wrong_pin_approaches'] < baseline['wrong_pin_approaches']
                     and metrics['bends'] <= baseline['bends'] + 1) or (

@@ -1,13 +1,21 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from multisim_unified_mcp.sheet_layout import block_proposals, compose_sheet_edits, infer_layout_blocks, plan_sheet_layout
-from multisim_unified_mcp.sheet_routing import compact_corridors, routing_neighborhoods, shared_channel_options
+from multisim_unified_mcp.layout_workflow import placement_operations
+from multisim_unified_mcp.network_routing import plan_network_trunk, planned_network_operations
+from multisim_unified_mcp.prewire_layout import plan_unwired_sheet, review_reasons
+from multisim_unified_mcp.sheet_layout import (
+    block_proposals, compose_sheet_edits, infer_layout_blocks, plan_sheet_layout, sheet_unit_references,
+)
+from multisim_unified_mcp.sheet_routing import (
+    compact_corridors, competing_wires, crossing_placement_candidates, rank_crossing_placements,
+    routing_neighborhoods, shared_channel_options,
+)
 from multisim_unified_mcp.wiring import (
     compare_placements, label_move_hints, module_placement_proposals, pin_alignment_hints, plan_component_group, plan_shared_trunks,
     plan_local_placement, plan_local_routing, plan_ordered_wiring, plan_parallel_trunk, plan_shorter_wires,
     self_intersects, terminal_groups,
-    wire_body_clearance_issues, wire_overlaps,
+    crossing_cluster_issues, repeated_crossing_issues, wire_body_clearance_issues, wire_overlaps, wire_spacing_issues,
 )
 
 
@@ -29,11 +37,114 @@ class WiringTest(TestCase):
     def setUp(self):
         self.detour = wire('w', [(10, 20), (20, 20), (20, 30), (40, 30), (40, 20), (70, 20)])
 
+    def test_reports_crowded_area_even_when_no_pair_crosses_twice(self):
+        wires = [
+            wire('h1', [(0, 18), (108, 18)]),
+            wire('h2', [(0, 27), (108, 27)]),
+            wire('v1', [(36, 9), (36, 36)]),
+            wire('v2', [(45, 9), (45, 36)]),
+            wire('v3', [(99, 9), (99, 36)]),
+        ]
+        self.assertEqual(list(repeated_crossing_issues(wires)), [])
+        region, = crossing_cluster_issues(wires)
+        self.assertEqual(region['wire_ids'], ['h1', 'h2', 'v1', 'v2'])
+        self.assertEqual(region['points'], [
+            dict(x=36, y=18), dict(x=36, y=27), dict(x=45, y=18), dict(x=45, y=27),
+        ])
+
+    def test_crossing_placement_suggests_feeders_and_respects_fixed_refs(self):
+        states = {'components': [
+            {'ref': ref, 'body_bounds': {'left': x}}
+            for ref, x in (('gate', 9), ('supply', 36), ('mux', 90))
+        ], 'wires': [
+            wire('signal', [(18, 27), (90, 27)], 'gate', 'mux'),
+            wire('rail', [(36, 9), (36, 45)], 'supply', 'tap'),
+            wire('address', [(18, 54), (90, 54)], 'input', 'mux'),
+        ]}
+        states['wires'][1]['target'].update(ref=None, component_id=None)
+        movable, joints, candidates = crossing_placement_candidates(states, {'signal', 'rail'}, {'mux'})
+        self.assertEqual(movable, ['gate', 'supply'])
+        self.assertEqual(joints, ['tap'])
+        self.assertTrue(any(set(moves) == {'gate', 'supply'} for moves in candidates.values()))
+        self.assertTrue(any('tap' in moves for moves in candidates.values()))
+        self.assertLessEqual(len(candidates), 16)
+
+    def test_crossing_placement_rejects_a_detour_that_adds_bends(self):
+        current = dict(symbol_clearance_violations=0, distinct_overlap=0, repeated_crossings=0, label_contacts=0,
+                       point_contacts=5, parallel_crowding=90, bends=3, length=576)
+        result = {
+            'baseline': {'sheet': current},
+            'fixed': {'routes': [], 'metrics': {'sheet': {**current, 'point_contacts': 3, 'bends': 8}}},
+            'candidates': [
+                {'name': 'separate', 'routes': [], 'metrics': {'sheet': {
+                    **current, 'point_contacts': 4, 'parallel_crowding': 45, 'bends': 2}}},
+            ],
+        }
+        rank_crossing_placements({'components': [], 'wires': []}, result)
+        self.assertEqual(result['recommended_strategy'], 'placement')
+        self.assertEqual(result['recommended'], 'separate')
+
+    def test_materializes_a_bent_shared_path_as_native_junctions(self):
+        pins = {'driver': (9, 9), 'far': (63, 36), 'middle': (45, 54), 'near': (27, 18)}
+        state = {'components': [
+            {'id': ref.lower(), 'ref': ref, 'pins': [dict(name='1', x=x, y=y)]}
+            for ref, (x, y) in pins.items()
+        ]}
+        paths = [
+            ('far', [(9, 9), (18, 9), (18, 36), (63, 36)]),
+            ('middle', [(9, 9), (18, 9), (18, 36), (45, 36), (45, 54)]),
+            ('near', [(9, 9), (18, 9), (18, 18), (27, 18)]),
+        ]
+        edits, groups = planned_network_operations(state, [
+            {'net': 'signal', 'source': ['driver', '1'], 'target': [target, '1'],
+             'points': [dict(x=x, y=y) for x, y in path]}
+            for target, path in paths
+        ])
+        self.assertEqual(groups, {frozenset((ref, '1') for ref in pins)})
+        self.assertEqual([edit['operation'] for edit in edits],
+                         ['connect_endpoints', 'split_wire', 'connect_endpoints', 'split_wire', 'connect_endpoints'])
+        self.assertEqual(edits[1]['arguments'], {'wire_id': {'$ref': 'net0_branch0.id'}, 'x': 45, 'y': 36})
+        self.assertEqual(edits[2]['arguments']['source'], {'junction_id': {'$ref': 'net0_tap1.junction_id'}})
+        self.assertEqual(edits[3]['arguments'], {'wire_id': {'$ref': 'net0_tap1.wire_ids.0'}, 'x': 18, 'y': 18})
+
+    def test_expands_selection_to_long_crowded_tracks_but_not_same_net(self):
+        state = {'wires': [
+            wire('chosen', [(9, 45), (153, 45)], 'IN', 'IC'),
+            wire('close', [(18, 54), (144, 54)]),
+            wire('far', [(18, 72), (144, 72)]),
+            wire('same_net', [(9, 45), (9, 36), (153, 36)], 'IN'),
+        ]}
+        self.assertEqual(competing_wires(state, {'chosen'}), {'close'})
+        self.assertEqual(routing_neighborhoods(state, {'input': ['IN', 'IC']}), [{'chosen', 'same_net', 'close'}])
+
     def test_straightens_a_detour_and_keeps_existing_crossing(self):
         other = wire('crossing', [(50, 10), (50, 30)])
         result, = plan(self.detour, other)
         self.assertEqual(result['points'], [{'x': 10, 'y': 20}, {'x': 70, 'y': 20}])
         self.assertEqual((result['bends_before'], result['bends_after']), (4, 0))
+
+    def test_parallel_spacing_prefers_more_separation_and_ignores_same_net(self):
+        outer = wire('outer', [(0, 90), (18, 90), (18, 45), (90, 45), (90, 90), (99, 90)])
+        inner = wire('inner', [(27, 54), (81, 54)])
+        warning, = wire_spacing_issues([outer, inner])
+        self.assertEqual((warning['gap'], warning['parallel_length']), (9, 54))
+        change, = plan(outer, inner, selected={'outer'})
+        self.assertEqual(change['parallel_crowding_after'], 0)
+        bridge = wire('join', [(27, 54), (27, 90), (0, 90)], 'inner:s', 'outer:s')
+        self.assertEqual(list(wire_spacing_issues([outer, inner, bridge])), [])
+
+    def test_repeated_crossing_is_flagged_and_rerouted_without_tightening_tracks(self):
+        first = wire('first', [(18,18), (63,18), (63,63), (99,63)])
+        second = wire('second', [(27,36), (81,36), (81,81), (99,81)])
+        state = {'wires': [first, second], 'components': [],
+                 'page': {'bounds': {'left': 0, 'top': 0, 'right': 126, 'bottom': 108}}}
+        issue, = repeated_crossing_issues(state['wires'])
+        self.assertEqual(issue['points'], [dict(x=63, y=36), dict(x=81, y=63)])
+        preview = plan_local_routing(state, lambda *_: False, {'first', 'second'}, preserve_parallel_spacing=True)
+        self.assertEqual(preview['baseline']['repeated_crossings'], 1)
+        clean = preview['alternatives'][0]['metrics']
+        self.assertEqual(clean['repeated_crossings'], 0)
+        self.assertLessEqual(clean['parallel_crowding'], preview['baseline']['parallel_crowding'])
 
     def test_rejects_new_crossing_or_wire_overlap(self):
         branch = wire('other', [(30, 10), (30, 24)])
@@ -92,6 +203,39 @@ class OrderedWiringTest(TestCase):
         self.assertEqual(len(terminal_groups(result['new_links'])),2)
 
 
+class NetworkTrunkTest(TestCase):
+    def setUp(self):
+        def part(ref, x, y):
+            return {'id': ref, 'ref': ref, 'pins': [dict(id=ref, name='1', x=x, y=y)],
+                    'body_bounds': dict(left=x+9, right=x+18, top=y-9, bottom=y+9)}
+
+        self.state = {'page': {'bounds': dict(left=0, top=0, right=180, bottom=180)},
+                      'components': [part('A', 117, 27), part('B', 117, 81), part('C', 117, 135)],
+                      'wires': [wire('a-b', [(117,27),(27,27),(27,81),(117,81)], 'A', 'B'),
+                                wire('a-c', [(117,27),(9,27),(9,135),(117,135)], 'A', 'C')]}
+
+    @staticmethod
+    def intersects(a, b, box):
+        return (min(a['x'], b['x']) <= box['right'] and max(a['x'], b['x']) >= box['left']
+                and min(a['y'], b['y']) <= box['bottom'] and max(a['y'], b['y']) >= box['top'])
+
+    def test_replaces_detours_with_a_native_trunk_and_branch(self):
+        plan = plan_network_trunk(self.state, 'a-b', self.intersects)
+        self.assertEqual(plan['terminal_count'], 3)
+        self.assertGreater(plan['length_removed'], 0)
+        operations = plan['operations']
+        self.assertEqual([op['operation'] for op in operations],
+                         ['delete_object', 'delete_object', 'connect_endpoints', 'split_wire', 'connect_endpoints'])
+        self.assertEqual(operations[3]['arguments']['wire_id'], {'$ref': 'trunk.id'})
+        self.assertEqual(operations[4]['arguments']['target']['component_ref'], 'B')
+        self.assertEqual(len(self.state['wires']), 2)
+
+    def test_leaves_named_network_alone_even_when_selected_by_another_wire(self):
+        self.state['wires'][1]['user_named'] = True
+        plan = plan_network_trunk(self.state, 'a-b', self.intersects)
+        self.assertEqual(plan, {'reason': 'The selected network contains a user-named wire'})
+
+
 class SheetLayoutTest(TestCase):
     def setUp(self):
         self.state = {'page': {'width': 162, 'height': 108,
@@ -113,6 +257,82 @@ class SheetLayoutTest(TestCase):
         for plan in moved:
             self.assertEqual(plan['moves']['A'], plan['moves']['C'])
             self.assertNotIn('B', plan['moves'])
+
+    def test_proposes_aligning_switch_to_the_first_junction(self):
+        self.state['wires'][0]['target'].update(id='tap', component_id=None, ref=None)
+        result, _ = plan_sheet_layout(self.state, {'input': ['A']}, ['B'], None,
+                                      lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []})
+        candidate = next(c for c in result['candidates'] if c['name'] == 'A:align_lead')
+        self.assertEqual(candidate['moves'], {'A': (0, 18)})
+        self.assertEqual(candidate['metrics']['bends'], 0)
+        local = plan_local_placement(self.state, lambda *_: False, lambda a, b, _: [a, b],
+                                     ['A'], candidates={'align': {'A': (0, 18)}})
+        self.assertEqual(local['recommended'], 'align')
+        self.assertEqual(local['candidates'][0]['metrics']['local']['bends'], 0)
+
+    def test_plans_an_unwired_switch_alignment_without_creating_native_wire_edits(self):
+        self.state['wires'] = []
+        for part in self.state['components']:
+            part['pins'][0]['name'] = '1'
+        result = plan_unwired_sheet(self.state, {'address': [('A', '1'), ('B', '1')]}, {'A'},
+                                   lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []})
+        self.assertEqual(result['baseline']['bends'], 2)
+        best = next(c for c in result['candidates'] if c['name'] == result['recommended'])
+        self.assertEqual(best['moves'], {'A': (45, 18)})
+        self.assertEqual(best['metrics']['bends'], 0)
+        self.assertEqual(best['routes'], [])
+        self.assertEqual(best['planned_routes'], [{'net': 'address', 'source': ['A', '1'], 'target': ['B', '1'],
+                                                  'points': [{'x': 72, 'y': 36}, {'x': 90, 'y': 36}]}])
+
+    def test_rejects_planned_pins_shared_across_nets(self):
+        self.state['wires'] = []
+        for part in self.state['components']:
+            part['pins'][0]['name'] = '1'
+        with self.assertRaisesRegex(ValueError, r'only one net: A\.1'):
+            plan_unwired_sheet(self.state, {'one': [('A', '1'), ('B', '1')], 'two': [('A', '1'), ('C', '1')]},
+                               {'A'}, lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []})
+
+    def test_candidate_requires_review_even_when_bends_improve(self):
+        previous = dict(wrong_pin_approaches=0, distinct_overlap=0, body_clearance_contacts=0,
+                        label_contacts=0, parallel_crowding=36, bends=4)
+        candidate = {**previous, 'parallel_crowding': 54, 'label_contacts': 1, 'bends': 2}
+        self.assertEqual(review_reasons(candidate, previous, {('ambiguous_wire_touch',)}),
+                         ['label_contacts', 'ambiguous_wire_touch', 'increased_parallel_crowding'])
+        self.assertEqual(review_reasons({**previous, 'bends': 2}, previous, set()), [])
+
+    def test_unwired_planner_tries_block_moves_and_reports_blocked_recommendations(self):
+        self.state['wires'] = []
+        for part in self.state['components']:
+            part['pins'][0]['name'] = '1'
+
+        def label_collision(_parts, wires):
+            return {'issues': [{'kind': 'wire_overlaps_label', 'severity': 'warning', 'wire': w['id']}
+                               for w in wires if w['id'].startswith('planned:')]}
+
+        result = plan_unwired_sheet(self.state, {'bus': [('B', '1'), ('A', '1'), ('C', '1')]},
+                                   {'A', 'C'}, lambda *_: False, lambda a, b, _: [a, b], label_collision,
+                                   blocks={'inputs': ['A', 'C'], 'target': ['B']})
+        self.assertTrue(any(len(c['moves']) == 2 for c in result['candidates']))
+        self.assertIsNone(result['recommended'])
+        self.assertTrue(result['tradeoffs'])
+        self.assertTrue(all('wire_overlaps_label' in c['reasons'] for c in result['tradeoffs']))
+
+    def test_shared_package_units_are_planned_by_label_and_moved_by_native_id(self):
+        a, b, c = self.state['components']
+        for part, label in ((a, 'U1A'), (c, 'U1B')):
+            part.update(ref='U1', labels=[{'kind': 'reference', 'text': label}])
+            part['pins'][0]['name'] = 'OUT'
+        b['pins'][0]['name'] = 'IN'
+        self.state['wires'][0]['source']['ref'] = 'U1'
+        state, identifiers = sheet_unit_references(self.state)
+        self.assertEqual([part['ref'] for part in state['components']], ['U1A', 'B', 'U1B'])
+        self.assertEqual(state['wires'][0]['source']['ref'], 'U1A')
+        self.assertEqual(self.state['wires'][0]['source']['ref'], 'U1')
+        plan, _ = plan_sheet_layout(state, {'gate': ['U1B']}, ['U1A'], None,
+                                    lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []})
+        self.assertIn('baseline', plan)
+        edits = placement_operations(state, {'moves': {'U1B': (9, 0)}, 'routes': []}, identifiers)
+        self.assertEqual(edits[0]['arguments']['component_ref'], 'C')
 
     def test_recommends_better_routing_without_editing_original_state(self):
         result, canvas = plan_sheet_layout(

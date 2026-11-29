@@ -66,3 +66,26 @@ function uprightReflections(ref) {
 editorHandlers.uprightLabels = ({refs}) => ({changed: refs.flatMap(uprightReflections)});
 
 editorHandlers.moveForPlacement = args => movePreservingGeometry(args);
+
+editorHandlers.discardWorkingDocument = ({path}) => {
+  const active = project();
+  if (projectPath(active.proj).toLowerCase() !== path.toLowerCase()) {
+    throw new Error('The active document does not match the working copy path');
+  }
+  const projectCount = method('DrwEngine.dll','?GetProjectCount@CWorkSpace@@','uint',['pointer']);
+  const before = projectCount(active.workspace);
+  const modified = inspect().modified;
+  const setModified = method('DrwEngine.dll','?SetAllModified@CProject@@','void',['pointer','uint8']);
+  setModified(active.proj,0);
+  method('DrwEngine.dll','?FileCloseProject@CWorkspaceContainer@@','int',['pointer','pointer','uint8'])(
+    active.container,active.proj,0);
+  if (projectCount(active.workspace) >= before) {
+    if (modified) setModified(active.proj,1);
+    throw new Error('Multisim did not close the requested working copy');
+  }
+  selectedProjectIndex = 0;
+  selectedSheetId = null;
+  cachedDiagram = null;
+  objectHandles.clear();
+  return {document_closed:true};
+};

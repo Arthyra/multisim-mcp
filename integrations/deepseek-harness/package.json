@@ -1,11 +1,15 @@
 {
   "name": "dsh-multisim-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Connect DeepSeek Harness to an installed Multisim MCP gateway on Windows.",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
-  "files": ["index.js", "cordis.patch.yml", "LICENSE"],
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "LICENSE"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Arthyra/multisim-mcp.git",

@@ -23,11 +23,11 @@ def register_layout_plan(plans, identity, operations, expected):
     return ident
 
 
-def placement_operations(state, candidate):
+def placement_operations(state, candidate, component_ids=None):
     junctions = {wire[end]['id']: wire[end] for wire in state['wires'] for end in ('source', 'target')
                  if not wire[end].get('ref') and not wire[end].get('component_id')}
     operations = [{'operation': 'move_component_preserving_wiring',
-                   'arguments': {'component_ref': ref, 'dx': dx, 'dy': dy}}
+                   'arguments': {'component_ref': (component_ids or {}).get(ref, ref), 'dx': dx, 'dy': dy}}
                   for ref, (dx, dy) in candidate['moves'].items() if dx or dy]
     operations.extend({'operation': 'move_junction', 'arguments': {
         'junction_id': ident, 'x': junctions[ident]['x'] + dx, 'y': junctions[ident]['y'] + dy}}

@@ -80,12 +80,98 @@ def route_quality(path, hits, distinct):
     return overlaps, crossings, *score(path)
 
 
+def tight_parallel_spans(first, second):
+    """Report different tracks less than two grid steps apart for four steps or more."""
+    for a, b in pairwise(first):
+        for c, d in pairwise(second):
+            for axis in (0, 1):
+                cross = 1 - axis
+                gap = abs(a[cross] - c[cross])
+                if not (a[cross] == b[cross] and c[cross] == d[cross] and 0 < gap < 18):
+                    continue
+                start = max(min(a[axis], b[axis]), min(c[axis], d[axis]))
+                end = min(max(a[axis], b[axis]), max(c[axis], d[axis]))
+                if end - start >= 36:
+                    yield gap, end - start
+
+
+def parallel_crowding(first, second):
+    return sum(length for _, length in tight_parallel_spans(first, second))
+
+
+def wire_spacing_issues(wires):
+    networks = wire_networks(wires)
+    paths = [(wire, normalized([(p['x'], p['y']) for p in wire['points']])) for wire in wires]
+    for (a, first), (b, second) in combinations(paths, 2):
+        if networks[a['source']['id']] == networks[b['source']['id']]:
+            continue
+        spans = list(tight_parallel_spans(first, second))
+        if spans:
+            yield {'kind': 'tight_parallel_wires', 'severity': 'warning', 'wire_ids': [a['id'], b['id']],
+                   'gap': min(gap for gap, _ in spans), 'preferred_gap': 18,
+                   'parallel_length': sum(length for _, length in spans), 'suggestion': 'plan_local_routing'}
+
+
 def proper_crossing(a, b, x, y):
     def axes(path):
         return {axis for p, q in pairwise(path) for axis in (0, 1)
                 if p[1-axis] == q[1-axis] == (x, y)[1-axis]
                 and min(p[axis], q[axis]) < (x, y)[axis] < max(p[axis], q[axis])}
     return any(i != j for i in axes(a) for j in axes(b))
+
+
+def crossing_points(first, second, hits):
+    return {(x, y) for _, x, y, right, bottom in hits
+            if (x, y) == (right, bottom) and proper_crossing(first, second, x, y)}
+
+
+def repeat_crossing_count(path, others, distinct, hits):
+    by_wire = defaultdict(list)
+    for hit in hits:
+        if hit[0] in distinct:
+            by_wire[hit[0]].append(hit)
+    return sum(max(0, len(crossing_points(path, other_path, by_wire[wire['id']])) - 1)
+               for wire, other_path in others if wire['id'] in by_wire)
+
+
+def distinct_wire_crossings(wires):
+    networks = wire_networks(wires)
+    paths = [(wire, normalized([(p['x'], p['y']) for p in wire['points']])) for wire in wires]
+    for (a, first), (b, second) in combinations(paths, 2):
+        if networks[a['source']['id']] == networks[b['source']['id']]:
+            continue
+        crossings = crossing_points(first, second, contacts(first, a, [(b, second)]))
+        if crossings:
+            yield (a['id'], b['id']), crossings
+
+
+def repeated_crossing_issues(wires):
+    for pair, crossings in distinct_wire_crossings(wires):
+        if len(crossings) > 1:
+            yield {'kind': 'repeated_wire_crossing', 'severity': 'warning', 'wire_ids': list(pair),
+                   'points': [dict(x=x, y=y) for x, y in sorted(crossings)], 'suggestion': 'plan_local_routing'}
+
+
+def crossing_cluster_issues(wires):
+    """Find several different wire pairs crossing in a small area of the sheet."""
+    at_point = defaultdict(set)
+    for pair, crossings in distinct_wire_crossings(wires):
+        for point in crossings:
+            at_point[point].add(pair)
+    while at_point:
+        # Anchor windows at observed crossings to avoid missing a cluster at a tile edge.
+        x, y = min(at_point)
+        nearby = {p for p in at_point if p[0] - x <= 54 and abs(p[1] - y) <= 27}
+        pairs = set().union(*(at_point[p] for p in nearby))
+        wire_ids = sorted({ident for pair in pairs for ident in pair})
+        if len(nearby) < 3 or len(pairs) < 3:
+            del at_point[x, y]
+            continue
+        yield {'kind': 'crowded_crossing_region', 'severity': 'warning', 'wire_ids': wire_ids,
+               'points': [dict(x=px, y=py) for px, py in sorted(nearby)],
+               'suggestion': 'plan_local_placement'}
+        for point in nearby:
+            del at_point[point]
 
 
 def body_keepouts(bodies, clearance=9):
@@ -181,10 +267,17 @@ def plan_shorter_wires(state, intersects, wire_ids=None, extra_routes=None):
         original_contacts = contacts(path, wire, others)
         original_pins = covered_pins(path, pins)
         original_clearance = body_clearance_contacts(wire, path, bodies, keepouts, intersects, leads)
-        baseline = (len(original_clearance), *route_quality(path, original_contacts, distinct))
+        def quality(candidate, hits):
+            overlap, crossings, bends, length = route_quality(candidate, hits, distinct)
+            crowding = sum(parallel_crowding(candidate, other_path)
+                           for other, other_path in others if other['id'] in distinct)
+            repeats = repeat_crossing_count(candidate, others, distinct, hits)
+            return overlap, repeats, crossings, crowding, bends, length
+
+        baseline = (len(original_clearance), *quality(path, original_contacts))
         best = None
         extra = extra_routes.get(wire_id, ()) if extra_routes else ()
-        shifts = shifted_segments(path) if any(baseline[:3]) else ()
+        shifts = shifted_segments(path) if any(baseline[:5]) else ()
         for candidate in chain(alternatives(path), shifts, extra):
             if len(candidate) < 2 or any(not (page['left'] <= x <= page['right'] and page['top'] <= y <= page['bottom'])
                                          for x, y in candidate):
@@ -205,26 +298,29 @@ def plan_shorter_wires(state, intersects, wire_ids=None, extra_routes=None):
             if covered_pins(candidate, pins) - original_pins:
                 continue
             hits = contacts(candidate, wire, others)
-            quality = (0, *route_quality(candidate, hits, distinct))
-            if quality >= baseline or (best and quality >= best[0]):
+            candidate_quality = (0, *quality(candidate, hits))
+            if candidate_quality >= baseline or (best and candidate_quality >= best[0]):
                 continue
             if any(other not in distinct or x0 != x1 or y0 != y1 or
                    not proper_crossing(candidate, paths[other], x0, y0)
                    for other, x0, y0, x1, y1 in hits - original_contacts):
                 continue
-            best = quality, candidate, points
+            best = candidate_quality, candidate, points
         if best is not None:
-            (_, overlap, crossings, bends, length), paths[wire_id], points = best
-            old_clearance, old_overlap, old_crossings, old_bends, old_length = baseline
+            (_, overlap, repeats, crossings, crowding, bends, length), paths[wire_id], points = best
+            old_clearance, old_overlap, old_repeats, old_crossings, old_crowding, old_bends, old_length = baseline
             changes.append({'wire_id': wire_id, 'points': points, 'bends_before': old_bends,
                             'bends_after': bends, 'length_before': old_length, 'length_after': length,
                             'clearance_violations_before': old_clearance, 'clearance_violations_after': 0,
                             'distinct_overlap_before': old_overlap, 'distinct_overlap_after': overlap,
-                            'point_contacts_before': old_crossings, 'point_contacts_after': crossings})
+                            'point_contacts_before': old_crossings, 'point_contacts_after': crossings,
+                            'repeated_crossings_before': old_repeats, 'repeated_crossings_after': repeats,
+                            'parallel_crowding_before': old_crowding, 'parallel_crowding_after': crowding})
     return changes
 
 
-LOCAL_ROUTE_METRICS = ('symbol_clearance_violations', 'distinct_overlap', 'point_contacts', 'label_contacts', 'bends', 'length')
+LOCAL_ROUTE_METRICS = ('symbol_clearance_violations', 'distinct_overlap', 'repeated_crossings', 'point_contacts',
+                       'label_contacts', 'parallel_crowding', 'bends', 'length')
 
 
 def local_channel_paths(path, source_exit, target_exit):
@@ -356,11 +452,12 @@ def plan_ordered_wiring(state, pairs, intersects, reserved_columns=()):
             'metrics':dict(zip(('point_contacts','bends','length'),costs))}
 
 
-def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=True, preserve_pin_clearance=False):
+def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=True,
+                       preserve_pin_clearance=False, preserve_parallel_spacing=False):
     """Compare combinations of routes with all connector endpoints held fixed."""
     by_id = {wire['id']: wire for wire in state['wires']}
-    if search and not 2 <= len(wire_ids) <= 16:
-        raise ValueError('Select 2 to 16 wires from one local routing area')
+    if search and not 1 <= len(wire_ids) <= 16:
+        raise ValueError('Select 1 to 16 wires from one local routing area')
     missing = set(wire_ids) - by_id.keys()
     if missing:
         raise ValueError(f'Unknown wire IDs: {", ".join(sorted(missing))}')
@@ -389,15 +486,15 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
     @lru_cache(maxsize=None)
     def interaction(a, route_a, b, route_b):
         hits = contacts(route_a, by_id[a], [(by_id[b],route_b)])
-        if not hits:
-            return zero
         distinct = networks[by_id[a]['source']['id']] != networks[by_id[b]['source']['id']]
         for _, x0,y0,x1,y1 in hits-original_contacts(a,b):
             if not distinct or x0 != x1 or y0 != y1 or not proper_crossing(route_a,route_b,x0,y0):
                 return None
         overlap = sum(x1-x0+y1-y0 for _,x0,y0,x1,y1 in hits if distinct)
         points = sum(x0==x1 and y0==y1 for _,x0,y0,x1,y1 in hits)
-        return 0,overlap,points,0,0,0
+        crowding = parallel_crowding(route_a, route_b) if distinct else 0
+        repeats = max(0, len(crossing_points(route_a, route_b, hits)) - 1) if distinct else 0
+        return 0,overlap,repeats,points,0,crowding,0,0
 
     def individually(ident, path):
         wire = by_id[ident]
@@ -407,7 +504,7 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
         outside = [interaction(ident,path,other,paths[other]) for other in fixed]
         if None in outside:
             return None
-        return add((violations,0,0,label_hits,*score(path)),*outside)
+        return add((violations,0,0,0,label_hits,0,*score(path)),*outside)
 
     baseline = add(*(individually(ident,paths[ident]) for ident in selected),
                    *(interaction(a,paths[a],b,paths[b]) for a,b in combinations(selected,2)))
@@ -455,6 +552,7 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
 
     completed = {}
     by_constraints = sorted(selected,key=lambda ident:len(options[ident]))
+    crowding_index = LOCAL_ROUTE_METRICS.index('parallel_crowding')
 
     def candidate_key(value, planned):
         return (value, sum(path != paths[ident] for ident,path in planned),
@@ -471,7 +569,7 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
                         next_beam.append((add(previous,value,*costs),(*planned,(ident,path))))
             beam = sorted(next_beam,key=lambda candidate: candidate_key(*candidate))[:12]
         for value, planned in beam:
-            if value < baseline:
+            if value < baseline and (not preserve_parallel_spacing or value[crowding_index] <= baseline[crowding_index]):
                 completed[tuple(sorted(planned, key=lambda item: positions[item[0]]))] = value
 
     alternatives_found = []
@@ -511,7 +609,8 @@ def translated(box, dx, dy):
 
 
 PLACEMENT_METRICS = ('wrong_pin_approaches', 'distinct_overlap', 'body_clearance_contacts',
-                     'tight_pin_turns', 'point_contacts', 'label_contacts', 'bends', 'length')
+                     'tight_pin_turns', 'point_contacts', 'label_contacts', 'repeated_crossings',
+                     'parallel_crowding', 'bends', 'length')
 
 
 def pin_exit(end, body):
@@ -657,7 +756,8 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
 
     def quality(wire, path, others, boxes, bodies, keepout, leads):
         different = {w['id'] for w, _ in others if networks[w['source']['id']] != networks[wire['source']['id']]}
-        overlap, crossings, bends, length = route_quality(path, contacts(path, wire, others), different)
+        hits = contacts(path, wire, others)
+        overlap, crossings, bends, length = route_quality(path, hits, different)
         wrong = tight = 0
         if len(path) > 1:
             for key, index, neighbor in (('source', 0, 1), ('target', -1, -2)):
@@ -667,7 +767,9 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
                     wrong += outward is not None and direction(path[index], path[neighbor]) != outward
                     tight += outward is not None and len(path) > 2 and score((path[index], path[neighbor]))[1] < 18
         near = body_clearance_contacts(wire, path, bodies, keepout, intersects, leads)
-        return wrong, overlap, len(near), tight, crossings, sum(crosses(path, box) for box in boxes), bends, length
+        crowding = sum(parallel_crowding(path, other_path) for w, other_path in others if w['id'] in different)
+        repeats = repeat_crossing_count(path, others, different, hits)
+        return wrong, overlap, len(near), tight, crossings, sum(crosses(path, box) for box in boxes), repeats, crowding, bends, length
 
     def metrics(routed, boxes, bodies, leads, selected=None):
         keepout = body_keepouts(bodies)
@@ -749,7 +851,10 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
         def choose(wire, options, neighbors):
             def rank(path):
                 value = quality(wire, path, neighbors, label_boxes, body_by_id, keepout, symbol_leads)
-                return (*value[:6], misses_track(wire['id'], path), *value[6:])
+                if proposal.get('prefer_label_clearance'):
+                    # A draft route may accept a clean crossing to stay legible.
+                    return (*value[:4], value[5], value[6], value[4], misses_track(wire['id'], path), *value[7:])
+                return (*value[:4], value[6], *value[4:6], misses_track(wire['id'], path), *value[7:])
             return min(options, key=rank)
 
         if lane_wires:

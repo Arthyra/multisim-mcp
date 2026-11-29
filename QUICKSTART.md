@@ -24,16 +24,28 @@
 
 ### 第一个电路
 
-1. 用 `native_create_circuit` 创建空白工程。编辑现有工程时，先用 `native_open_copy` 将源文件复制到指定的未占用绝对路径。要把这份副本交给 COM，请关闭后通过 `native_open_circuit` 重新打开副本。
+1. 用 `native_create_circuit` 创建空白工程。编辑现有工程时，先用 `native_open_copy` 创建源文件的工作副本。两种工具省略 `output_path` 时都在系统临时目录创建工程。要把这份副本交给 COM，请关闭后通过 `native_open_circuit` 重新打开副本。
 2. 用 `native_search_library` 按型号搜索元件。以 `74LS153N` 为例，可选 `TTL / 74LS` 条目。将库条目的型号、组和系列传给 `native_place_component`，再按实际引脚名接线。
-3. 用 `native_get_circuit_state` 核对引脚和隐藏供电，用 `native_check_netlist` 检查电气连接。用 `native_check_layout` 检查图面，再保存工程。用 `native_export_image` 导出电路图。
+3. 用 `native_get_circuit_state` 核对引脚和隐藏供电，用 `native_check_netlist` 检查电气连接。用 `native_check_layout` 检查图面，再保存工程。需要交付图面时，用 `native_export_image` 导出。
 4. 数字逻辑先做[交互仿真](#验证-f5-数字逻辑)。数值分析先停止交互仿真，再用 `native_run_analysis` 跑工作点或瞬态，或用 `native_run_ac_sweep` 做交流扫频。将返回的 `raw_path` 交给 `native_read_waveform` 读取采样点。
+
+### 工作副本与交付
+
+每项任务只建一个临时工作副本。摆位和走线方案在内存中比较，确需导出的检查图放在同一临时目录。每种要求交付的电路只保留一个主工程文件，后续修订沿用该文件名。交付目录只放成品和用户需要的报告、图片或测试结果。用 `native_save_copy` 把成品保存到指定位置。直接编辑模式另存成品后，网关会移除原先由它创建的临时文件。如果成品保存后仍在编辑副本模式，以 `save_changes: false` 和 `discard_copy_path` 关闭，网关会清理它自己创建的工作文件。客户端明确指定的路径由客户端管理。回复中列出成品的准确路径。
 
 ### 原理图排版与布线
 
-整理整张原理图时，在工程副本上调用 `native_plan_sheet_layout`。用 `blocks` 给输入、逻辑、输出和反馈等功能块各列一组器件编号，如 `{"inputs":["K1","K2"],"logic":["U1"],"outputs":["Y1","Y2"]}`。工具比较成组移动、端子对齐和原位重布线，可用 `fixed_refs` 锁定摆位，或用 `canvas: [宽, 高]` 扩大图纸。指定 `supply_load_pins` 时，工具还会尝试把所选负载接到已有的同网主线，单独报告供电支路的变化。推荐方案返回 `plan_id`，可用 `native_apply_layout_plan` 一次应用并导出前后图。没有推荐方案时，工具会列出候选的指标和冲突，供调整功能块划分后再试。
+先调用 `native_export_image`，省略 `output_path`，直接查看整张原理图。确定哪段线绕行、哪个接点挤在一起、哪些器件移位能拉直走线，再选择布线工具。调整后复看整图，细节看不清时传 `region` 放大。预览会直接返回 MCP 图片并清理临时文件。需要保存成品图时才传 `output_path`。如果客户端没有把图片交给模型，可用它的图片查看器打开导出的 PNG，或说明图面尚待复核。网表和布局诊断用于验证连接和定位问题。
+
+整理整张原理图时，在工程副本上调用 `native_plan_sheet_layout`。用 `blocks` 给输入、逻辑、输出和反馈等功能块各列一组器件编号，如 `{"inputs":["K1","K2"],"logic":["U1"],"outputs":["Y1","Y2"]}`。工具比较成组移动、端子对齐和原位重布线，可用 `fixed_refs` 锁定摆位，或用 `canvas: [宽, 高]` 扩大图纸。指定 `supply_load_pins` 时，工具还会尝试把所选负载接到已有的同网主线，单独报告供电支路的变化。推荐方案返回 `plan_id`，可用 `native_apply_layout_plan` 一次应用，需要时可导出前后图。没有推荐方案时，工具会列出候选的指标和冲突，供调整功能块划分后再试。
 
 可省略 `blocks`，让整图工具按原生网络和器件所在的行列推断成组器件。返回值会列出推断分组，必要时可显式指定。`native_plan_sheet_layout` 会把竞争同一片区域的导线一起试排，也会试着收紧没有器件、标签或导线拐点的走廊，保留穿过该走廊的导线顺序。
+
+刚放完元件时，可以用 `planned_nets` 先预览摆位和进线通道，例如 `{"addr0":[["K1","OUT"],["U1","A"]]}`。每个网络先写驱动引脚，再写负载引脚。工具比较引脚对齐、相邻开关错列与共用进线区域，返回预计的 `planned_routes`。设置 `wire_planned_nets: true` 后，应用 `plan_id` 会一起完成摆位和原生接线，并在分叉处创建接点。默认只应用摆位和已有导线的调整。候选方案在内存中比较，复用一个工作副本，确认后再保存成品。要丢弃并关闭临时副本，调用 `native_close_copy` 并传入 `save_changes: false` 和副本的绝对路径 `discard_copy_path`，再清理或复用该路径。计划中每个引脚只能属于一个网络，并且在当前图面上是空闲的。
+
+用 `blocks` 将需要协调摆位的器件列入候选。推荐方案须通过元件、标注及异网重叠检查，并避免增加长距离贴线。如果找不到合格方案，`tradeoffs` 会列出最接近的候选及需要处理的问题。可据此改变分组、锁定位置或扩大画布再试。
+
+如果是两根线反复交叉（`repeated_wire_crossing`），用返回的 `wire_ids` 调用 `native_plan_local_routing`，设置 `include_neighbors: true` 可将竞争通道的邻线纳入比较。如果是多线在同一区域扎堆交叉（`crowded_crossing_region`），将该区域至多 16 根线的 `wire_ids` 传入 `native_plan_local_placement`。工具会从线端推断可移动的器件和接点，并和只改线的方案比较。用 `fixed_refs` 锁定要保留位置的器件。
 
 <details>
 <summary>局部摆位、接线与图面检查工具</summary>
@@ -46,7 +58,7 @@
 
 `native_check_layout` 会报告贴着符号外框、穿过其他引脚引线或间隙不足的导线，类型为 `wire_symbol_clearance`。`native_simplify_wiring` 优先避让这些区域，允许正常向外接出的引脚引线。
 
-如果反馈、供电或时钟线互相占用通道，可用 `native_plan_local_routing` 一起比较。传入 `wire_ids` 或 `component_refs` 选择 2 到 16 根线。工具保留接点和引脚，比较局部走线方案，`apply: true` 应用排名第一的方案并核对端子归属。
+如果反馈、供电或时钟线互相占用通道，可用 `native_plan_local_routing` 一起比较。传入 `wire_ids` 或 `component_refs` 选择 1 到 16 根线。工具保留接点和引脚，比较局部走线方案，`apply: true` 应用排名第一的方案并核对端子归属。
 
 如果固定引脚后仍有绕线，用 `native_plan_local_placement` 同时比较摆位和走线。传入 `movable_refs`，可加 `movable_junction_ids` 指定允许移动的接点。结果中的 `fixed` 是固定摆位时的最佳走线，`candidates` 给出可移动方案的局部和整页指标。
 
@@ -115,16 +127,28 @@ In `gateway_status`, `available` means the backend session is still connected. `
 
 ### First circuit
 
-1. Use `native_create_circuit` for a blank project. Before editing an existing project, use `native_open_copy` with an unused absolute output path. To hand that copy to COM, close it and reopen the copy with `native_open_circuit` first.
+1. Use `native_create_circuit` for a blank project. Before editing an existing project, use `native_open_copy`. Both tools create a project in the system temp directory when `output_path` is omitted. To hand that copy to COM, close it and reopen the copy with `native_open_circuit` first.
 2. Find exact parts with `native_search_library`. For example, `74LS153N` has a `TTL / 74LS` entry. Pass the name, group, and family to `native_place_component`, then wire the actual pins.
-3. Inspect pins and hidden supplies with `native_get_circuit_state`. Use `native_check_netlist` to verify connectivity and `native_check_layout` to inspect the drawing before saving. Use `native_export_image` to export a schematic image.
+3. Inspect pins and hidden supplies with `native_get_circuit_state`. Use `native_check_netlist` to verify connectivity and `native_check_layout` to inspect the drawing before saving. Use `native_export_image` if a schematic image is part of the deliverable.
 4. Check digital logic using [interactive simulation](#verify-live-f5-logic). For numerical analysis, stop interactive simulation, then use `native_run_analysis` for operating point or transient analysis, or `native_run_ac_sweep` for AC. Pass the returned `raw_path` to `native_read_waveform` to read samples.
+
+### Working copies and deliverables
+
+Use one temporary working copy per task. Compare placement and routing in memory and keep any inspection images in the same temporary directory. Deliver one main project per requested circuit or method and keep its filename on later revisions. Use the delivery directory for final projects and requested reports, images, or test results. Use `native_save_copy` to save the final project to its delivery path. In direct mode, saving to the delivery path removes the gateway-created temporary source. In comparison-copy mode, close the scratch tab with `save_changes: false` and `discard_copy_path` so the gateway can remove its own temporary working file. The client manages any paths it explicitly chose. Give the exact paths of the final files.
 
 ### Schematic layout and routing
 
-To lay out an entire schematic, call `native_plan_sheet_layout` on a working copy. Use `blocks` to name functional groups of part references, for example `{"inputs":["K1","K2"],"logic":["U1"],"outputs":["Y1","Y2"]}`. The tool compares block moves, terminal alignment, and rerouting in place. Use `fixed_refs` to lock parts and `canvas: [width, height]` to enlarge the sheet. With `supply_load_pins`, the tool also tries to connect the selected loads to an existing rail on their net and reports that branch's changes separately. Apply the recommended `plan_id` with `native_apply_layout_plan` and export matched before/after images. If no candidate improves the current layout, use the candidate metrics and conflicts to revise the block grouping.
+Call `native_export_image` without `output_path` to view the complete schematic before choosing what to move or reroute. Identify detours, crowded junctions, and leads that a part move could straighten. Review the complete drawing again after editing and use `region` for details. The preview returns an MCP image and removes the temporary render. Supply `output_path` when you need an exported image file. If the client does not pass images to the model, use its image viewer to open the exported PNG or report that visual review is pending. Use netlist and layout checks to verify connectivity and locate problems.
+
+To lay out an entire schematic, call `native_plan_sheet_layout` on a working copy. Use `blocks` to name functional groups of part references, for example `{"inputs":["K1","K2"],"logic":["U1"],"outputs":["Y1","Y2"]}`. The tool compares block moves, terminal alignment, and rerouting in place. Use `fixed_refs` to lock parts and `canvas: [width, height]` to enlarge the sheet. With `supply_load_pins`, the tool also tries to connect the selected loads to an existing rail on their net and reports that branch's changes separately. Apply the recommended `plan_id` with `native_apply_layout_plan` and export matched before/after images if needed. If no candidate improves the current layout, use the candidate metrics and conflicts to revise the block grouping.
 
 You can omit `blocks` to infer groups from native connectivity and aligned component rows or columns. The preview reports those groups so you can override them. `native_plan_sheet_layout` tries alternative routes jointly for wires competing in the same area. It also tries narrowing corridors free of parts, labels, and turns while preserving the order of the wires through them.
+
+After placing parts, pass `planned_nets`, for example `{"addr0":[["K1","OUT"],["U1","A"]]}`, to preview placement and routing before wiring. List the driving pin first, followed by the load pins. The planner compares pin alignment, staggered switch positions, and shared routing space. With `wire_planned_nets: true`, applying the reviewed `plan_id` places and wires the sheet in one native edit with junctions at shared branches. By default, the plan only applies placement and changes to existing wires. Compare candidates in memory and reuse one working copy until you save the final design. To discard the scratch tab, call `native_close_copy` with `save_changes: false` and its absolute `discard_copy_path` before removing or reusing the file. Each planned pin must be free and belong to a single planned net.
+
+Use `blocks` to include parts that need coordinated placement. Recommended candidates must clear symbols and labels, keep separate nets from overlapping, and avoid increasing long stretches of crowded parallel lines. If none qualifies, `tradeoffs` reports the closest candidates and the issues to resolve. Adjust the blocks, fixed positions, or canvas and preview again.
+
+For `repeated_wire_crossing`, pass its `wire_ids` to `native_plan_local_routing` with `include_neighbors: true` to compare competing tracks. For `crowded_crossing_region`, pass up to 16 of the region’s `wire_ids` to `native_plan_local_placement` to infer movable parts and junctions and compare their routes with fixed placement. Use `fixed_refs` to lock parts.
 
 <details>
 <summary>Local placement, wiring, and inspection tools</summary>
@@ -137,7 +161,7 @@ Route cleanup prioritizes overlap between distinct nets, point contacts, bends a
 
 `native_check_layout` reports routes that touch a symbol outline, cross another pin lead or leave too little clearance as `wire_symbol_clearance`. `native_simplify_wiring` avoids these areas and allows a normal outward lead at the connected pin.
 
-Use `native_plan_local_routing` when feedback, supply or clock wires compete for the same space. Select 2 to 16 wires with `wire_ids` or `component_refs`. The tool compares local routing combinations with fixed pins and junctions. Use `apply: true` to apply the top result and check terminal groups.
+Use `native_plan_local_routing` when wires compete for the same space. Select 1 to 16 wires with `wire_ids` or `component_refs`. The tool keeps pins and junctions fixed and prefers more space between long parallel tracks. Use `apply: true` to apply the top result and check terminal groups. `native_check_layout` also suggests alignment moves for single-pin switches and indicators. Use `native_plan_local_placement` to preview the move and the resulting routes together.
 
 Use `native_plan_local_placement` to compare placement and routing together when fixed pins force detours. Pass `movable_refs` and optionally `movable_junction_ids`. The result compares the best fixed routing with movable candidates and reports both local and whole-sheet metrics.
 

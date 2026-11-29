@@ -101,7 +101,25 @@ WORKFLOW_TOOLS = {
 PLACEMENT_GUIDANCE = (
     "Plan placement from the actual pin connections. Group parts by signal path and reserve room for "
     "shared trunks with short branches. Move parts when their positions cause detours or crowd labels. "
-    "Inspect the native drawing before accepting an automatic plan."
+    "Align single-pin switches and indicators with the pins or junctions they serve. Leave at least two "
+    "grid steps between long parallel tracks where space permits. For placed but unwired parts, preview placement "
+    "and routes using native_plan_sheet_layout with planned_nets and wire_planned_nets=true. Apply the reviewed plan on the same working copy and inspect native_check_layout and the drawing."
+)
+DELIVERY_GUIDANCE = (
+    "Use one task-scoped temporary working copy for drafts, comparisons, and retries. Omit output_path "
+    "when creating or opening a temporary working copy to use the system temp directory. "
+    "Preview in memory. Export trial images only when needed, "
+    "into the same temporary directory. Save one clearly named final "
+    "project per requested circuit or method. Keep that filename on later revisions. Put only requested "
+    "deliverables in the delivery directory. Close the scratch tab and remove task-owned temporary files "
+    "after delivery. Preserve originals and list the exact final files in the response."
+)
+LAYOUT_REVIEW_GUIDANCE = (
+    "For layout work, call native_export_image without output_path to view the complete drawing before "
+    "choosing what to move or reroute. Identify the specific wires, junctions or parts that need work. "
+    "Before delivery, review the complete drawing at normal scale and crop a region only when detail is needed. "
+    "Follow inputs through the logic to outputs, then review supply and feedback. Use layout findings to guide the review. "
+    "If the model cannot view images, use the client's image viewer when available or report that visual review is pending."
 )
 VERIFICATION_GUIDANCE = (
     "For layout-only iterations, inspect the drawing and check affected pin-to-net assignments. "
@@ -153,12 +171,21 @@ async def serve(backends: dict[str, Backend]) -> None:
             if upstream in backend.tools and backend.session is not None
         }
         # Clients that use only tools/list also receive the workflow guidance.
-        for name in ("native_edit_batch", "native_plan_sheet_layout"):
+        for name in (
+            "native_create_circuit", "native_open_copy", "native_save_copy", "native_save_source", "native_export_image",
+            "native_apply_layout_plan", "native_edit_batch", "native_plan_sheet_layout",
+        ):
             if name in tools:
                 tool = tools[name]
+                guidance = (PLACEMENT_GUIDANCE if name in ("native_edit_batch", "native_plan_sheet_layout")
+                            else DELIVERY_GUIDANCE)
                 tools[name] = tool.model_copy(update={
-                    "description": f"{tool.description or ''} {PLACEMENT_GUIDANCE}".strip(),
+                    "description": f"{tool.description or ''} {guidance}".strip(),
                 })
+        if (layout_tool := tools.get("native_check_layout")) is not None:
+            tools[layout_tool.name] = layout_tool.model_copy(update={
+                "description": f"{layout_tool.description or ''} {LAYOUT_REVIEW_GUIDANCE}".strip(),
+            })
 
         call_lock = asyncio.Lock()
 
@@ -227,19 +254,24 @@ async def serve(backends: dict[str, Backend]) -> None:
             "multisim-mcp",
             version=version("multisim-unified-mcp"),
             instructions=(
-                "Follow the requested circuit, textbook method and part models. Use a working copy "
-                "before editing an original. Use Native for editing and supported simulations. "
+                "Follow the requested circuit, textbook method and part models. "
+                f"{DELIVERY_GUIDANCE} "
+                "Close disposable tabs with native_close_copy and their exact discard_copy_path. "
+                "Use Native for editing and supported simulations. "
                 "Verify electrical connectivity with native nets or a netlist and inspect layout separately. "
                 f"{PLACEMENT_GUIDANCE} "
                 "Align frequently connected pins and place supply terminals near the pins they drive. Prefer straight runs or one turn "
                 "where pin exits allow it. Use native junctions at the visible branch points. Preview "
-                "native_simplify_branches for shared trunks, native_plan_local_routing for nearby wire groups, "
+                "native_simplify_branches for shared trunks. Set rebuild_network=true with one wire ID to preview "
+                "a new shared trunk for that visible network. Preview native_plan_local_routing with include_neighbors=true to include crossing and crowded adjacent wires, "
                 "native_plan_sheet_layout for whole-sheet functional blocks, native_plan_local_placement for small groups, and "
                 "native_preview_ordered_wiring for matched pin groups. Apply reviewed plans with native_apply_layout_plan. Use "
                 "native_plan_parallel_trunk to reorganize parallel supply taps, and native_plan_component_group "
                 "to align repeated parts and labels. Use native_compare_placements "
                 "to compare alternative layouts of connected parts before moving them. "
-                "Inspect the exported drawing after applying changes. "
+                f"{LAYOUT_REVIEW_GUIDANCE} Use crowded_crossing_region from "
+                "native_check_layout to locate groups of crossings. Pass up to 16 of the region’s wire_ids to "
+                "native_plan_local_placement to compare inferred moves with fixed placement. Export a comparison only when needed. "
                 f"{VERIFICATION_GUIDANCE} Use native_verify_f5_cases to compare real indicators with the expected truth table. "
                 "Use native_run_analysis or native_run_ac_sweep and native_read_waveform for numerical analysis. "
                 "Use handoff_to_com when COM is required or for a cross-check. It stops, saves and releases "

@@ -3,14 +3,116 @@
 from collections import defaultdict
 from itertools import combinations
 
-from .wiring import contacts, normalized, pin_exit, proper_crossing, score, wire_networks
+from .wiring import (
+    contacts, crossing_cluster_issues, local_placement_candidates, normalized, parallel_crowding,
+    pin_exit, preview_route_state, proper_crossing, score, wire_networks,
+)
+
+
+def wire_competition(wires, paths, seeds=None):
+    groups = wire_networks(wires)
+    for first, second in combinations(wires, 2):
+        a, b = first['id'], second['id']
+        if seeds is not None and (a in seeds) == (b in seeds):
+            continue
+        if groups[first['source']['id']] == groups[second['source']['id']]:
+            continue
+        hits = contacts(paths[a], first, [(second, paths[b])])
+        weight = sum(1 if (x, y) == (u, v) and proper_crossing(paths[a], paths[b], x, y) else 6
+                     for _, x, y, u, v in hits)
+        weight += (parallel_crowding(paths[a], paths[b]) + 35) // 36
+        if weight:
+            yield a, b, weight
+
+
+def competing_wires(state, selected):
+    wires = state['wires']
+    paths = {w['id']: normalized((p['x'], p['y']) for p in w['points']) for w in wires}
+    burden = defaultdict(int)
+    for a, b, weight in wire_competition(wires, paths, selected):
+        burden[b if a in selected else a] += weight
+    return set(sorted(burden, key=lambda ident: (-burden[ident], ident))[:min(4, 16 - len(selected))])
+
+
+def crossing_placement_candidates(state, selected, fixed_refs):
+    """Find movable endpoints and nearby junctions for a selected crossing region."""
+    by_id = {wire['id']: wire for wire in state['wires']}
+    if not 1 <= len(selected) <= 16 or not selected <= by_id.keys():
+        raise ValueError('Select 1 to 16 existing wire IDs from one crossing region')
+    components, junctions = defaultdict(set), defaultdict(set)
+    for wire in state['wires']:
+        for end in (wire['source'], wire['target']):
+            if end.get('ref'):
+                components[end['ref']].add(wire['id'])
+            elif not end.get('component_id'):
+                junctions[end['id']].add(wire['id'])
+
+    scope = set(selected)
+    movable = []
+    # Keep high-fan-out receiving parts fixed when their feeder parts can move.
+    for ref, wires in sorted(components.items(), key=lambda item: (
+            len(item[1] - selected), -len(item[1] & selected), item[0])):
+        if ref not in fixed_refs and wires & selected and len(scope | wires) <= 16:
+            movable.append(ref)
+            scope |= wires
+            if len(movable) == 2:
+                break
+    if not movable:
+        return [], [], {}
+    joints = sorted((ident for ident, wires in junctions.items()
+                     if wires & selected and len(scope | wires) <= 16),
+                    key=lambda ident: (-len(junctions[ident] & selected), ident))[:1]
+    proposals = local_placement_candidates(state, set(movable), set(joints))
+    plans = {item['name']: item['moves'] for item in proposals}
+    if len(movable) == 2:
+        a, b = movable
+        for dx, dy in ((-27, 0), (27, 0), (0, -27), (0, 27)):
+            plans[f'separate_{dx}_{dy}'] = {a: (dx, dy), b: (-dx, -dy)}
+    if joints:
+        joint = joints[0]
+        for delta in (-27, 27):
+            for axis in (0, 1):
+                offset = (delta, 0) if axis == 0 else (0, delta)
+                # One moved feeder and its nearby junction can open a channel
+                # that either edit in isolation leaves blocked.
+                plans[f'channel_{axis}_{delta}'] = {joint: offset, movable[0]: offset}
+    combined = [name for name in plans if len(plans[name]) > 1]
+    ordered = list(dict.fromkeys([*combined, *plans]))
+    return movable, joints, {name: plans[name] for name in ordered[:16]}
+
+
+def rank_crossing_placements(state, result):
+    """Prefer an improvement to the drawing without adding bends elsewhere."""
+    def crowded_points(wires):
+        return sum(len(issue['points']) for issue in crossing_cluster_issues(wires))
+
+    baseline = result['baseline']['sheet']
+    baseline['crowded_crossing_points'] = crowded_points(state['wires'])
+    keys = ('crowded_crossing_points', 'point_contacts', 'parallel_crowding', 'bends', 'length')
+    guarded = ('symbol_clearance_violations', 'distinct_overlap', 'repeated_crossings', 'label_contacts', *keys[:-1])
+
+    def quality(metrics):
+        return tuple(metrics[key] for key in keys)
+
+    feasible = []
+    for item in [result['fixed'], *result['candidates']]:
+        if 'metrics' not in item:
+            continue
+        drawing = preview_route_state(state, item.get('moves', {}), item.get('junction_moves', {}), item['routes'])
+        metrics = item['metrics']['sheet']
+        metrics['crowded_crossing_points'] = crowded_points(drawing['wires'])
+        if all(metrics[key] <= baseline[key] for key in guarded) and quality(metrics) < quality(baseline):
+            feasible.append(item)
+    best = min(feasible, key=lambda item: quality(item['metrics']['sheet']), default=None)
+    result['recommended'] = best.get('name') if best else None
+    result['recommended_strategy'] = ('keep_current' if best is None else
+                                      'fixed' if best is result['fixed'] else 'placement')
 
 
 def routing_neighborhoods(state, blocks, limit=3):
     wires = state['wires']
     paths = {w['id']: normalized((p['x'], p['y']) for p in w['points']) for w in wires}
     owners = {ref: block for block, refs in blocks.items() for ref in refs}
-    groups = wire_networks(wires)
     neighbors = defaultdict(dict)
     burden = defaultdict(int)
     by_block = defaultdict(set)
@@ -19,17 +121,10 @@ def routing_neighborhoods(state, blocks, limit=3):
         for end in (wire['source'], wire['target']):
             if end.get('ref') in owners:
                 by_block[owners[end['ref']]].add(wire['id'])
-    for first, second in combinations(wires, 2):
-        a, b = first['id'], second['id']
-        if groups[first['source']['id']] == groups[second['source']['id']]:
-            continue
-        hits = contacts(paths[a], first, [(second, paths[b])])
-        weight = sum(1 if (x, y) == (u, v) and proper_crossing(paths[a], paths[b], x, y) else 6
-                     for _, x, y, u, v in hits)
-        if weight:
-            neighbors[a][b] = neighbors[b][a] = weight
-            burden[a] += weight
-            burden[b] += weight
+    for a, b, weight in wire_competition(wires, paths):
+        neighbors[a][b] = neighbors[b][a] = weight
+        burden[a] += weight
+        burden[b] += weight
 
     def order(ident):
         return -burden[ident], -score(paths[ident])[0], positions[ident]
