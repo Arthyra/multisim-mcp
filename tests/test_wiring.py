@@ -446,6 +446,19 @@ class LocalRoutingTest(TestCase):
         self.assertEqual(candidate['metrics']['local']['bends'],0)
         self.assertEqual(candidate['routes'],[{'wire_id':'a','points':[{'x':18,'y':27},{'x':81,'y':27}]}])
         self.assertEqual(state,before)
+        def check_labels(parts, _wires):
+            part = next(part for part in parts if part['ref'] == 'U2')
+            return {'issues': [{'kind': 'label_overlap', 'label_id': 'U2-label', 'other_component': 'U1'}]
+                    if part['body_bounds']['top'] == 18 else []}
+
+        collision = plan_local_placement(
+            state, lambda *_: False, no_route, ['U2'], extra_wire_ids=['b'],
+            candidates={'align': {'U2': (0, -18)}}, check_layout=check_labels,
+        )
+        self.assertIsNone(collision['recommended'])
+        candidate, = collision['candidates']
+        self.assertEqual(candidate['reason'], 'Placement would introduce a label overlap')
+        self.assertNotIn('routes', candidate)
         with self.assertRaisesRegex(ValueError,'explicitly unlocked'):
             plan_local_placement(state,lambda *_: False,no_route,['U2'],extra_wire_ids=['b'],
                                  candidates={'move_locked':{'U1':(9,0)}})

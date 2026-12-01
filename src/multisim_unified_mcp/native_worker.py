@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from base64 import b64encode
+import ctypes
+from ctypes import wintypes
 from functools import cache
 from pathlib import Path
 import re
@@ -103,6 +105,18 @@ def require_native_profile(runtime_status):
     status = runtime_status()
     if not (status["available"] and status["compatible"]):
         raise RuntimeError("Native requires the verified Multisim 14.3.1500.0 module fingerprints")
+
+
+def show_owned_editor(host):
+    """Keep the editor reachable if Windows sends it a file-open request."""
+    if not host.owned:
+        return
+    hwnd = int(host.agent.exports_sync.identity()["hwnd"], 16)
+    if hwnd:
+        show = ctypes.WinDLL("user32").ShowWindowAsync
+        show.argtypes = [wintypes.HWND, ctypes.c_int]
+        show.restype = wintypes.BOOL
+        show(hwnd, 4)  # SW_SHOWNOACTIVATE
 
 
 def distant_power_labels(components, wires, page, intersects):
@@ -275,13 +289,17 @@ def main() -> None:
     def open_editor(host, source_path, isolated=False, output_path=None, _startup_attempt=0):
         require_native_profile(runtime_status)
         try:
-            return upstream_open(host, source_path, isolated, output_path, _startup_attempt)
+            opened = upstream_open(host, source_path, isolated, output_path, _startup_attempt)
         except RuntimeError as error:
             # On some cold launches the x86 Frida agent exits before the
             # circuit is editable. Retry only the creation of an owned editor.
             if isolated or _startup_attempt or str(error) != "Multisim exited during startup with code 3221225477":
                 raise
-            return upstream_open(host, source_path, _startup_attempt=1)
+            opened = upstream_open(host, source_path, _startup_attempt=1)
+        # The pinned backend hides its editor after startup. Windows may still
+        # route .ms14 files to that editor, so show it without moving focus.
+        show_owned_editor(host)
+        return opened
 
     bridge.NativeHost._open = open_editor
 
@@ -674,7 +692,7 @@ def main() -> None:
                                     candidates: dict[str, dict[str, tuple[int,int]]] | None = None,
                                     fixed_refs: list[str] | None = None) -> dict:
         """Preview joint placement and routing for 1–3 movable parts. Pass only wire_ids from a crowded crossing region to infer movable feeders and nearby junctions. fixed_refs locks parts in that mode. With explicit movable_refs, wire_ids can add stationary-end wires. Compare with fixed placement. Apply a reviewed candidate with native_apply_layout_plan."""
-        from multisim_native_mcp.layout import intersects, orthogonal_path
+        from multisim_native_mcp.layout import check_layout, intersects, orthogonal_path
         from multisim_unified_mcp.sheet_layout import sheet_unit_references
         from multisim_unified_mcp.sheet_routing import crossing_placement_candidates, rank_crossing_placements
         from multisim_unified_mcp.wiring import plan_local_placement, terminal_groups
@@ -694,7 +712,7 @@ def main() -> None:
             elif fixed_refs:
                 raise ValueError('Use fixed_refs when inferring movable parts from wire_ids')
             result = plan_local_placement(state,intersects,orthogonal_path,movable_refs,movable_junction_ids or (),
-                                          wire_ids or (),candidates)
+                                          wire_ids or (),candidates,check_layout=check_layout)
             if inferred:
                 result.update(movable_refs=movable_refs, movable_junction_ids=movable_junction_ids)
                 rank_crossing_placements(state, result)

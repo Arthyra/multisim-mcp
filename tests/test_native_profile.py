@@ -14,6 +14,23 @@ from multisim_unified_mcp.native_worker import (
 
 
 class NativeWorkerStartupTest(TestCase):
+    def test_owned_editor_is_shown_without_taking_focus(self):
+        host = Mock(owned=True)
+        host.agent.exports_sync.identity.return_value = {"hwnd": "0x1234"}
+        with patch.object(native_worker.ctypes, "WinDLL", create=True) as library:
+            native_worker.show_owned_editor(host)
+
+        library.assert_called_once_with("user32")
+        library.return_value.ShowWindowAsync.assert_called_once_with(0x1234, 4)
+
+    def test_attached_editor_keeps_its_window_state(self):
+        host = Mock(owned=False)
+        with patch.object(native_worker.ctypes, "WinDLL", create=True) as library:
+            native_worker.show_owned_editor(host)
+
+        host.agent.exports_sync.identity.assert_not_called()
+        library.assert_not_called()
+
     def test_gateway_site_packages_do_not_override_native_dependencies(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

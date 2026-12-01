@@ -1039,7 +1039,7 @@ def local_placement_candidates(state, refs, allowed_junctions):
 
 
 def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movable_junctions=(),
-                         extra_wire_ids=(), candidates=None):
+                         extra_wire_ids=(), candidates=None, *, check_layout=None):
     """Compare a fixed route plan and bounded placement trials over the same wire scope."""
     refs, junctions = set(movable_refs), set(movable_junctions)
     refs_in_state = [p['ref'] for p in state['components']]
@@ -1081,7 +1081,15 @@ def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movab
         return {'local':plan_local_routing(drawing,intersects,scope,search=False),
                 'sheet':plan_local_routing(drawing,intersects,global_ids,search=False)}
 
+    def label_overlaps(drawing):
+        return {
+            (issue.get('label_id'), issue.get('other_component'), tuple(issue.get('label_ids', ())))
+            for issue in check_layout(drawing['components'], [])['issues']
+            if issue['kind'] == 'label_overlap'
+        } if check_layout else set()
+
     original_conflicts = conflicts(state)
+    original_label_overlaps = label_overlaps(state)
     fixed = current['alternatives'][0] if current['alternatives'] else {'changes':[], 'metrics':current['baseline']}
     fixed_state = preview_route_state(state,{}, {}, fixed['changes'])
     fixed_metrics = {'local':fixed['metrics'], 'sheet':plan_local_routing(fixed_state,intersects,global_ids,search=False)}
@@ -1097,6 +1105,9 @@ def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movab
             continue
         moves, junction_moves = placement['moves'], placement.get('junction_moves',{})
         projected = preview_route_state(state,moves,junction_moves,placement['routes'])
+        if label_overlaps(projected) - original_label_overlaps:
+            candidate['reason'] = 'Placement would introduce a label overlap'
+            continue
         replanned = plan_local_routing(projected,intersects,scope)
         for changes in [option['changes'] for option in replanned['alternatives']] + [[]]:
             final_by_id = {route['wire_id']:route for route in chain(placement['routes'],changes)}

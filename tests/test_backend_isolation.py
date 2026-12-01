@@ -107,7 +107,27 @@ class BackendIsolationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("one task-scoped temporary working copy", description)
                     self.assertIn("Keep that filename on later revisions", description)
                     self.assertIn("remove task-owned temporary files", description)
+                    self.assertIn("restart Multisim before reopening the file", description)
             self.assertIn("review the complete drawing", tools["native_check_layout"].description)
+            sheet_plan = tools["native_plan_sheet_layout"].description
+            self.assertIn("order inputs by destination pin", sheet_plan)
+            self.assertIn("Count the routes between blocks", sheet_plan)
+            for name in ("native_plan_local_routing", "native_plan_local_placement", "native_compare_placements"):
+                with self.subTest(tool=name):
+                    self.assertIn("name the defect", tools[name].description)
+                    self.assertIn("compare fixed placement with a small component move", tools[name].description)
+                    self.assertIn("same region at the same scale", tools[name].description)
+                    self.assertIn("use more of the sheet", tools[name].description)
+                    self.assertIn("Keep the baseline", tools[name].description)
+            self.assertIn("include_neighbors=true", tools["native_plan_local_routing"].description)
+            self.assertIn("explicit alignment candidate", tools["native_plan_local_placement"].description)
+            self.assertIn("source order with destination pin order", tools["native_preview_ordered_wiring"].description)
+            self.assertIn("shared trunk", tools["native_simplify_branches"].description)
+            self.assertIn("visible junctions and the native electrical nets", tools["native_check_netlist"].description)
+            verification = tools["native_apply_layout_plan"].description
+            self.assertIn("check affected pin-to-net assignments", verification)
+            self.assertIn("analysis settings and measurement points", verification)
+            self.assertIn("missing evidence as unverified", verification)
 
     async def test_gateway_preserves_inline_schematic_content(self):
         async with gateway() as session:

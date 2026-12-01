@@ -99,11 +99,24 @@ WORKFLOW_TOOLS = {
 }
 
 PLACEMENT_GUIDANCE = (
-    "Plan placement from the actual pin connections. Group parts by signal path and reserve room for "
-    "shared trunks with short branches. Move parts when their positions cause detours or crowd labels. "
+    "For a new drawing, plan placement from the actual pin connections before routing. Group parts by signal flow, "
+    "order inputs by destination pin, align repeated branches, and leave room for shared trunks and labels. "
+    "Count the routes between blocks before choosing their spacing. Place feedback and control near the parts "
+    "they serve and reserve a separate path for return wiring when it would cross the main signal flow. "
     "Align single-pin switches and indicators with the pins or junctions they serve. Leave at least two "
-    "grid steps between long parallel tracks where space permits. For placed but unwired parts, preview placement "
-    "and routes using native_plan_sheet_layout with planned_nets and wire_planned_nets=true. Apply the reviewed plan on the same working copy and inspect native_check_layout and the drawing."
+    "grid steps between long parallel tracks where space permits. For placed but unwired parts, use "
+    "native_plan_sheet_layout with planned_nets and wire_planned_nets=true to preview placement and routing together."
+)
+ROUTING_GUIDANCE = (
+    "For an existing drawing, view the full schematic first and name the defect a change should fix. "
+    "Straighten an isolated detour in place. "
+    "When several wires detour around the same part, compare fixed placement with a small component move "
+    "and rerouting in the same region at the same scale. Prefer a clear single crossing to a long detour. "
+    "When a corridor is too narrow, spread the parts or use more of the sheet before tightening the wire spacing. "
+    "Use one native trunk per shared run with a junction at each visible tap. Keep different nets off the same segment. "
+    "Examine tradeoffs in crossings, spacing, bends and labels. A shorter route can still make the drawing harder to read. "
+    "Choose the smallest change that fixes the defect without introducing ambiguous connections. Keep the baseline "
+    "when no candidate improves the drawing."
 )
 DELIVERY_GUIDANCE = (
     "Use one task-scoped temporary working copy for drafts, comparisons, and retries. Omit output_path "
@@ -112,17 +125,26 @@ DELIVERY_GUIDANCE = (
     "into the same temporary directory. Save one clearly named final "
     "project per requested circuit or method. Keep that filename on later revisions. Put only requested "
     "deliverables in the delivery directory. Close the scratch tab and remove task-owned temporary files "
-    "after delivery. Preserve originals and list the exact final files in the response."
+    "after delivery. Preserve originals and list the exact final files in the response. "
+    "If the saved file is current but the user still sees an older drawing, ask them to close that tab "
+    "and reopen the final file from disk. If the view remains stale, ask them to save their other work "
+    "and restart Multisim before reopening the file."
 )
 LAYOUT_REVIEW_GUIDANCE = (
     "For layout work, call native_export_image without output_path to view the complete drawing before "
-    "choosing what to move or reroute. Identify the specific wires, junctions or parts that need work. "
-    "Before delivery, review the complete drawing at normal scale and crop a region only when detail is needed. "
-    "Follow inputs through the logic to outputs, then review supply and feedback. Use layout findings to guide the review. "
+    "choosing what to move or reroute. Before delivery, review the complete drawing at normal scale once. "
+    "Follow inputs through the logic to outputs, then review supply and feedback. Look for unnecessary bends, "
+    "tight tracks, wires against symbols or labels, loose stubs, and junction dots away from visible branches. "
+    "Use layout findings to focus the visual review. Crop a region when detail is needed. "
     "If the model cannot view images, use the client's image viewer when available or report that visual review is pending."
 )
 VERIFICATION_GUIDANCE = (
-    "For layout-only iterations, inspect the drawing and check affected pin-to-net assignments. "
+    "For layout-only iterations, inspect the drawing and check affected pin-to-net assignments using "
+    "component references and pin names. Distinguish the intended pin grouping, visible junctions and the native "
+    "electrical nets. If a junction looks wrong, inspect its incident wires and their nets before reconnecting anything. "
+    "When testing changed behavior, choose inputs that distinguish the intended circuit from the suspected fault. "
+    "When comparing simulation results, use the same stimuli, "
+    "analysis settings and measurement points. Report missing evidence as unverified. "
     "Reuse prior simulation results when component parameters and pin-to-net assignments match the "
     "verified circuit. For a new circuit, an electrical change, or a request to retest, run the relevant "
     "simulation once from the final saved file."
@@ -171,21 +193,41 @@ async def serve(backends: dict[str, Backend]) -> None:
             if upstream in backend.tools and backend.session is not None
         }
         # Clients that use only tools/list also receive the workflow guidance.
-        for name in (
-            "native_create_circuit", "native_open_copy", "native_save_copy", "native_save_source", "native_export_image",
-            "native_apply_layout_plan", "native_edit_batch", "native_plan_sheet_layout",
-        ):
+        tool_guidance = {
+            "native_create_circuit": DELIVERY_GUIDANCE,
+            "native_open_copy": DELIVERY_GUIDANCE,
+            "native_save_copy": DELIVERY_GUIDANCE,
+            "native_save_source": DELIVERY_GUIDANCE,
+            "native_export_image": DELIVERY_GUIDANCE,
+            "native_apply_layout_plan": f"{DELIVERY_GUIDANCE} {LAYOUT_REVIEW_GUIDANCE} {VERIFICATION_GUIDANCE}",
+            "native_edit_batch": PLACEMENT_GUIDANCE,
+            "native_plan_sheet_layout": PLACEMENT_GUIDANCE,
+            "native_plan_local_routing": (
+                f"{ROUTING_GUIDANCE} Use include_neighbors=true when a nearby wire limits the route, "
+                "and preview before applying a change."
+            ),
+            "native_plan_local_placement": (
+                f"{ROUTING_GUIDANCE} Keep accepted parts fixed. Supply an explicit alignment candidate if the automatic "
+                "options miss a simple improvement you can see in the schematic."
+            ),
+            "native_compare_placements": ROUTING_GUIDANCE,
+            "native_preview_ordered_wiring": (
+                "Compare source order with destination pin order before routing. If the order differs, move or reorder "
+                "the sources when allowed, then route the group with consistent spacing."
+            ),
+            "native_simplify_branches": (
+                "Trace the source and taps on one native net. Preview a shared trunk when several branches duplicate "
+                "the same run, and use a junction where each tap leaves the trunk."
+            ),
+            "native_check_netlist": VERIFICATION_GUIDANCE,
+            "native_check_layout": LAYOUT_REVIEW_GUIDANCE,
+        }
+        for name, guidance in tool_guidance.items():
             if name in tools:
                 tool = tools[name]
-                guidance = (PLACEMENT_GUIDANCE if name in ("native_edit_batch", "native_plan_sheet_layout")
-                            else DELIVERY_GUIDANCE)
                 tools[name] = tool.model_copy(update={
                     "description": f"{tool.description or ''} {guidance}".strip(),
                 })
-        if (layout_tool := tools.get("native_check_layout")) is not None:
-            tools[layout_tool.name] = layout_tool.model_copy(update={
-                "description": f"{layout_tool.description or ''} {LAYOUT_REVIEW_GUIDANCE}".strip(),
-            })
 
         call_lock = asyncio.Lock()
 
@@ -259,19 +301,12 @@ async def serve(backends: dict[str, Backend]) -> None:
                 "Close disposable tabs with native_close_copy and their exact discard_copy_path. "
                 "Use Native for editing and supported simulations. "
                 "Verify electrical connectivity with native nets or a netlist and inspect layout separately. "
-                f"{PLACEMENT_GUIDANCE} "
-                "Align frequently connected pins and place supply terminals near the pins they drive. Prefer straight runs or one turn "
-                "where pin exits allow it. Use native junctions at the visible branch points. Preview "
-                "native_simplify_branches for shared trunks. Set rebuild_network=true with one wire ID to preview "
-                "a new shared trunk for that visible network. Preview native_plan_local_routing with include_neighbors=true to include crossing and crowded adjacent wires, "
-                "native_plan_sheet_layout for whole-sheet functional blocks, native_plan_local_placement for small groups, and "
-                "native_preview_ordered_wiring for matched pin groups. Apply reviewed plans with native_apply_layout_plan. Use "
-                "native_plan_parallel_trunk to reorganize parallel supply taps, and native_plan_component_group "
-                "to align repeated parts and labels. Use native_compare_placements "
-                "to compare alternative layouts of connected parts before moving them. "
-                f"{LAYOUT_REVIEW_GUIDANCE} Use crowded_crossing_region from "
-                "native_check_layout to locate groups of crossings. Pass up to 16 of the region’s wire_ids to "
-                "native_plan_local_placement to compare inferred moves with fixed placement. Export a comparison only when needed. "
+                f"{PLACEMENT_GUIDANCE} {ROUTING_GUIDANCE} "
+                "Use native junctions at visible branches. Use native_plan_local_routing for fixed positions "
+                "and native_plan_local_placement for small moves. Pass crowded_crossing_region wire_ids from "
+                "native_check_layout to native_plan_local_placement to infer nearby movable parts. "
+                "Apply reviewed plans with native_apply_layout_plan on the same working copy. "
+                f"{LAYOUT_REVIEW_GUIDANCE} "
                 f"{VERIFICATION_GUIDANCE} Use native_verify_f5_cases to compare real indicators with the expected truth table. "
                 "Use native_run_analysis or native_run_ac_sweep and native_read_waveform for numerical analysis. "
                 "Use handoff_to_com when COM is required or for a cross-check. It stops, saves and releases "
