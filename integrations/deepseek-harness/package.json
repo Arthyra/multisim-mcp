@@ -1,6 +1,6 @@
 {
   "name": "dsh-multisim-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Connect DeepSeek Harness to an installed Multisim MCP gateway on Windows.",
   "license": "MIT",
   "type": "module",
