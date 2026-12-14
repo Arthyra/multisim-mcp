@@ -76,7 +76,7 @@
 
 用 `native_verify_f5_cases` 逐组核对实际灯态，见 [F5 参数示例](#f5-input)。所有行应使用同一组开关与指示灯名称。工具在每次拨动后等待指定的仿真时间，再读取一次灯态。这个时间条件不判断输出是否稳定。超时会停止后续用例，灯态不确定会单独标为 `indeterminate`。
 
-仅支持 Multisim 自带的 `INTERACTIVE_DIGITAL_CONSTANT` 与 `PROBE_DIG_RED`。工具在结束时恢复开关，只停止它自己启动的仿真。原本暂停的仿真需先手动恢复或停止。单独操作时可用 `native_control_interactive`、`native_set_logic_input` 与 `native_read_logic_indicators`。这些工具直接调用 Multisim 的交互事件，无需操作桌面鼠标或键盘。
+支持 Multisim 自带的 `INTERACTIVE_DIGITAL_CONSTANT` 与红、绿、蓝、橙四种 `PROBE_DIG` 探针。工具在结束时恢复开关，只停止它自己启动的仿真。原本暂停的仿真需先手动恢复或停止。单独操作时可用 `native_control_interactive`、`native_set_logic_input` 与 `native_read_logic_indicators`。这些工具直接调用 Multisim 的交互事件，无需操作桌面鼠标或键盘。
 
 <details>
 <summary>手动安装、工程交接与回归测试</summary>
@@ -179,7 +179,7 @@ For repeated branches between two facing rows of pins, pass `component_refs` alo
 
 Provide one input combination and expected indicator states per row to `native_verify_f5_cases`. See [F5 input](#f5-input). Use the same switch and indicator names throughout. The tool waits a specified simulated interval after switching inputs and takes one sample. That interval does not establish that the circuit is stable. A timeout stops the remaining cases. Uncertain indicator readings are marked `indeterminate`.
 
-The supported parts are Multisim's built-in `INTERACTIVE_DIGITAL_CONSTANT` and `PROBE_DIG_RED`. The tool restores the switches and stops a run it started. Resume or stop an already-paused run first. For individual operations, use `native_control_interactive`, `native_set_logic_input`, and `native_read_logic_indicators`. These call Multisim's native events without moving the desktop pointer or typing keys.
+The supported parts are Multisim's built-in `INTERACTIVE_DIGITAL_CONSTANT` and red, green, blue or orange digital probes. The tool restores the switches and stops a run it started. Resume or stop an already-paused run first. For individual operations, use `native_control_interactive`, `native_set_logic_input`, and `native_read_logic_indicators`. These call Multisim's native events without moving the desktop pointer or typing keys.
 
 <details>
 <summary>Manual setup, circuit handoff, and regression tests</summary>
@@ -276,6 +276,14 @@ python -m pip check
 }
 ```
 
+### Lab workflows
+
+- In `native_edit_batch`, place a 74LS00N gate A, then use its actual `package_ref` and `gate_index` 2–4 for the other gates. Omit the new reference. Check `native_pin_table` before wiring.
+- Preview `native_distribute_ground` for downward branches along a shared analog ground rail. Apply only after checking clearance. Named rails are preserved.
+- With real-time pacing enabled and F5 stopped, use `native_compare_startup` for an active-low reset switch. Check missed samples before interpreting mismatches.
+- Run `com_probe_sweep` in an idle COM session on a single sheet without probes. Select an interior wire point and provide cases such as `[{"R2":4700,"C1":1e-7},{"R2":10000,"C1":1e-7}]`. Allow several cycles after `start_s`. The probe is added to a disposable copy.
+- For custom LVDChild Speaker panels, stop F5 after capture and click Play Sound manually. Waveform audio uses a separate buffer.
+
 ### Tests
 
 ```powershell
@@ -288,3 +296,50 @@ python -m unittest discover -s tests -v
 | `--adder` | Full adder / 全加器 `.ms14` with switches / 开关 `A`, `B`, `Cin`; indicators / 指示灯 `S`, `Cout`; outputs / 电压输出 `V(OutProbe)`, `V(OutProbe1)`; free reference / 空闲位号 `U3`. |
 | `--cases-dir` | Eight saved input combinations / 八种已保存的输入组合. Use / 文件名为 `E5_000.ms14`–`E5_111.ms14`, with the same voltage outputs / 电压输出名相同. |
 | `--analog` (optional / 可选) | A wired analog `.ms14` with a source and ground for checking layout, netlist, image export, and numerical analysis. 用带电源和地的模拟电路检查布局、网表、导图及数值分析。 |
+
+## 实验工具与验证边界
+
+### 第一次布图
+
+1. 用 `native_search_library` 查询器件。可用“逻辑开关”“双向移位寄存器”“与非门”等常用中文名称。库存器件和仪器面板分开核实。
+2. `native_pin_table` 给出内部编号、图面标号、物理脚号和布局引用 `planning_ref`。同一标号有多个单元时，按单元核对。74LS00 的分组是配片建议，不会修改器件的真实封装。
+3. 新图用 `native_plan_sheet_layout` 传入驱动端在首位的 `planned_nets`，并启用 `wire_planned_nets`。对至少四个可移动信号元件的未布线新图，增加紧凑和宽松的分列候选。局部改图用 `blocks` 限定范围，`fixed_refs` 锁定不动的元件。指定 `optimize_power=false` 固定自动识别的电源。共用电源网络不会自动拆开。
+4. `native_check_layout.quality` 返回交叉、转角、总长、绕线、长供电线与越界信息。分数用于同一电路的方案比较。优先看阻断项、引脚网络和实际图面。没有更好的可行方案时可以保留原图。
+5. 默认按现有范围向右、向下扩页。用 `native_auto_fit_page` 单独预览，留白以 96 单位每英寸计算。左上越界时先处理 `shift_required`。核对后用 `native_apply_layout_plan` 应用，保存前再次检查。
+6. `native_select_project` 按绝对路径选择已打开的工程。切换后重新读取对象 ID。受管临时工程应先正常结束。可用 `native_session_changes` 查看相对上一版的变动。
+
+### 四灯逐拍测试
+
+使用 `native_verify_sequence`。下面的采样延时针对复位后第一拍在半秒内出现的示例。按实际时钟相位设置，避免采到翻转边沿。
+
+```json
+{
+  "indicators": ["X1", "X2", "X3", "X4"],
+  "expected": ["1000","1100","1110","1111","0111","0011","0001","0000","1111","0000"],
+  "reset_ref": "U5",
+  "step_s": 1,
+  "first_sample_s": 0.75,
+  "tolerance_s": 0.24,
+  "cycles": 1
+}
+```
+
+省略 `reset_ref` 可观察原有启动状态，不会强制开关为 1。复位与直接启动应分开测试。查看 `target_s`、`time_s`、`max_poll_gap_s` 和 `missed`。漏拍或未知状态无法通过验收。离散采样不能排除两次读取之间的毛刺。可用 `native_configure_interactive(real_time=true, persist=false)` 临时启用实时节奏。
+
+### 555 测量、试听与排错
+
+- `native_run_analysis` 生成瞬态 RAW 后先看实际向量名。用 `native_measure_signal` 指定 `raw_path`、`signal` 和启动结束后的 `start_s`。周期、高低电平时长以秒计，频率以 Hz 计，占空比为百分数。完整周期需要至少两个上升沿。
+- `native_run_parameter_sweep` 的参数用 SI 单位。用 `native_get_parameters` 查值槽，先确认电阻和电容的实际编号与索引。扫描结束核实 `restored` 和每组状态。单组失败不能当作测量结果。
+- `native_capture_digital_trace` 仅处理已记录的瞬态模拟向量，阈值交点由线性插值得出。纯数字灯态用 F5。
+- `native_waveform_audio` 对录得的向量重采样，返回交流有效值和静音判断。可指定新 WAV 文件路径，只有明确要求试听时才设 `play=true`。波形试听不代表 XLV1 已播放。
+- `native_speaker_panel` 只面向同一进程、单一工程中已打开的 Speaker-XLV 面板。先检查可用控件。自绘面板不一定暴露标准 Windows 按钮或输入框。核对设置后用 `native_capture_speaker` 等待指定仿真时长并停止，最后检查播放按钮。发出播放请求不能证明系统有音频输出。
+- `native_diagnose_simulation` 汇总 F5、数值分析、隐藏电源和可能缺少直流通路的节点。电容及仪器提示依靠元件编号筛查，需用 `native_check_netlist` 核实。先查看 `native_simulation_settings` 再决定是否调整求解器。弹窗期间不要重复提交写操作。
+- 对网关独占的隔离副本，数值分析进程退出时尝试重开分析前快照，失败会给出检查点路径。不会重放仿真。直接连接的用户工程不自动重启。可在停机后用 `native_recovery_checkpoint` 主动创建快照。
+
+### 实验电路补充操作
+
+- native_create_circuit 和 native_open_copy 默认同时打开符号与印迹管脚名称。传 show_pins=false 保留原设置。native_pin_display 可单独检查或设置当前图纸。
+- native_edit_batch 放置 74LS00N 时先放 A 门，再给后续放置操作的 arguments 传 package_ref（如 U1）和 gate_index（2、3、4）。用 native_pin_table 对照各单元的物理脚号。
+- native_distribute_ground 预览把单个模拟地共用干线上的向下支路改为就近接地。apply=true 执行并核对端点分组。保留直连支路。
+- native_compare_startup 在停止的副本上比较高电平启动与低脉冲复位。先启用实时仿真，按实际节拍检查 missed。
+- com_probe_sweep 在独立空闲 COM 会话中使用单页无探针工程，x、y 选导线内部。cases 使用 SI 单位。临时副本中限制自动瞬态步长并测量探针波形。高速信号可缩短 duration 并调小 max_step_s。Multisim 的 LVDChild 扬声器面板可识别，无法用标准按钮接口播放。

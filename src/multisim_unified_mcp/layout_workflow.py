@@ -1,12 +1,15 @@
 """Bind a reviewed layout plan to the native document and check the applied edit."""
 
 from hashlib import sha256
-from itertools import combinations
+from itertools import combinations, pairwise
 import json
 from pathlib import Path
 from uuid import uuid4
 
-from .wiring import contacts, normalized, proper_crossing, terminal_groups, wire_body_clearance_issues, wire_networks, wire_overlaps
+from .wiring import (
+    contacts, direction, normalized, pin_exit, proper_crossing, terminal_groups,
+    wire_body_clearance_issues, wire_networks, wire_overlaps,
+)
 
 
 def layout_identity(host, state):
@@ -21,6 +24,20 @@ def register_layout_plan(plans, identity, operations, expected):
     if len(plans) > 24:
         plans.pop(next(iter(plans)))
     return ident
+
+
+def preview_wire_replacements(state, wire_ids):
+    """Omit selected wires from a preview and defer their removal to apply."""
+    selected = set(wire_ids)
+    wires = [wire for wire in state['wires'] if wire['id'] not in selected]
+    found = len(state['wires']) - len(wires)
+    if found != len(selected):
+        raise ValueError('Use current wire IDs from the active sheet in replace_wire_ids')
+    if len(selected) != len(wire_ids):
+        raise ValueError('Each replacement wire ID must appear once')
+    return {**state, 'wires': wires}, [
+        {'operation': 'delete_object', 'arguments': {'object_id': ident}} for ident in wire_ids
+    ]
 
 
 def placement_operations(state, candidate, component_ids=None):
@@ -49,6 +66,22 @@ def checked_layout_issues(state, check_layout, intersects):
              tuple(sorted(i.get('wire_ids', ()))),tuple((p['x'],p['y']) for p in i.get('points', ()))) for i in relevant}
     networks = wire_networks(wires)
     paths = [(wire, normalized([(p['x'], p['y']) for p in wire['points']])) for wire in wires]
+    bodies = {part['id']: part['body_bounds'] for part in state['components']}
+    notes = [note for note in state.get('texts', ()) if note.get('bounds')]
+    for wire, path in paths:
+        for note in notes:
+            if any(intersects(a, b, note['bounds']) for a, b in pairwise(wire['points'])):
+                keys.add(('wire_overlaps_text', wire['id'], note['id']))
+        if len(path) < 2:
+            continue
+        for side, start, next_point in (('source', 0, 1), ('target', -1, -2)):
+            end = wire[side]
+            body = bodies.get(end.get('component_id'))
+            outward = pin_exit(end, body) if body else None
+            if outward is not None:
+                actual = direction(path[start], path[next_point])
+                if actual != outward:
+                    keys.add(('wrong_pin_approaches', wire['id'], end['id'], actual, outward))
     for (first, a), (second, b) in combinations(paths, 2):
         if networks[first['source']['id']] == networks[second['source']['id']]:
             continue

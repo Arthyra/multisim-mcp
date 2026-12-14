@@ -1,21 +1,21 @@
 """Score native placement against connections that have not been drawn yet."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import combinations
 
 from .layout_workflow import checked_layout_issues
 from .sheet_layout import block_proposals
 from .sheet_routing import routing_neighborhoods, shared_channel_options
 from .wiring import (
-    PLACEMENT_METRICS, compare_placements, normalized, pin_exit, plan_local_routing,
+    PLACEMENT_METRICS, compare_placements, facing_pin_moves, normalized, pin_exit, plan_local_routing,
     preview_route_state, repeated_crossing_issues,
 )
 
 
-def review_reasons(metrics, baseline, new_issues):
+def review_reasons(metrics, baseline, new_issues, *, replacing=False):
     unsafe = ('wrong_pin_approaches', 'distinct_overlap', 'body_clearance_contacts', 'label_contacts')
-    reasons = [key for key in unsafe if metrics[key]]
-    reasons.extend(sorted({issue[0] for issue in new_issues if issue[0] in {
+    reasons = [] if replacing else [key for key in unsafe if metrics[key]]
+    reasons.extend(sorted({issue[0] for issue in new_issues if replacing or issue[0] in {
         'ambiguous_wire_touch', 'wire_overlaps_label', 'wire_crosses_component',
     }}))
     if baseline and metrics['parallel_crowding'] > baseline['parallel_crowding']:
@@ -25,7 +25,8 @@ def review_reasons(metrics, baseline, new_issues):
     return reasons
 
 
-def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path, check_layout, blocks=None):
+def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path, check_layout, blocks=None,
+                      *, replacing=False):
     parts = {part['ref']: part for part in state['components']}
     connected = {wire[side]['id'] for wire in state['wires'] for side in ('source', 'target')}
     seen = set(connected)
@@ -76,6 +77,9 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
         for dx in (0, -45, 45):
             if dx or dy:
                 moves[f'{ref}:align:{dx}'] = {ref: (dx, dy)}
+    multi_pin_refs = {ref for ref in movable if len(parts[ref]['pins']) > 1}
+    for ref, (dx, dy) in facing_pin_moves(state['components'], hypothetical, multi_pin_refs)[:6]:
+        moves[f'{ref}:align_pins:{dx}:{dy}'] = {ref: (dx, dy)}
     nearby = []
     for (first, dy), (second, other_dy) in combinations(alignments.items(), 2):
         a, b = parts[first]['pins'][0], parts[second]['pins'][0]
@@ -107,6 +111,10 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
                 for ref, dy in list(alignments.items())[:3]:
                     if ref not in offsets and dy:
                         moves[f"{proposal['name']} + {ref}:align"] = {**offsets, ref: (0, dy)}
+    from .drawing_review import layered_trials, route_cost, supply_trials
+    moves.update(supply_trials(parts, combined['wires'], movable))
+    if not replacing and not state['wires']:
+        moves.update(layered_trials(parts, hypothetical, movable, state['page']['bounds']))
     drafts = [{'name': name, 'moves': offsets, 'reroute': planned_ids, 'sheet_routing': True,
                'prefer_label_clearance': True}
               for name, offsets in moves.items()]
@@ -195,8 +203,10 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
         if checked_layout_issues(drawing, check_layout, intersects) - original_issues:
             candidate['reason'] = 'Placement introduces issues on the current sheet'
         preview = preview_route_state(combined, candidate['moves'], {}, routes)
+        candidate['quality'] = route_cost(preview)
         issues = checked_layout_issues(preview, check_layout, intersects)
-        candidate['review_reasons'] = review_reasons(candidate['metrics'], baseline, issues - original_issues)
+        candidate['review_reasons'] = review_reasons(candidate['metrics'], baseline, issues - original_issues,
+                                                     replacing=replacing)
         for route in routes:
             if wire := planned_ids.get(route['wire_id']):
                 candidate['planned_routes'].append({'net': wire['net'], 'points': route['points'],
@@ -204,10 +214,11 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
 
     feasible = [candidate for candidate in evaluated if 'metrics' in candidate and 'reason' not in candidate
                 and not candidate['review_reasons']]
-    ranked = sorted(feasible, key=lambda item: (rank(item)[0][:5], switch_bends(item), rank(item)))
+    ranked = sorted(feasible, key=lambda item: (rank(item)[0][:5], switch_bends(item), item['quality']['cost'], rank(item)))
     tradeoffs = sorted((candidate for candidate in evaluated if candidate.get('review_reasons')
                         and 'reason' not in candidate), key=rank)
     return {'baseline': baseline, 'candidates': evaluated,
+            **({'existing_layout_issues': dict(Counter(issue[0] for issue in original_issues))} if replacing else {}),
             'ranked': [item['name'] for item in ranked], 'recommended': ranked[0]['name'] if ranked else None,
             'tradeoffs': [{'name': item['name'], 'reasons': item['review_reasons']} for item in tradeoffs[:3]],
             'page': state['page']['bounds']}

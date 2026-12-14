@@ -1,11 +1,12 @@
+import asyncio
 from os import environ
 from pathlib import Path
 from shutil import copyfile
 from subprocess import run
 import sys
 from tempfile import TemporaryDirectory
-from unittest import TestCase
-from unittest.mock import MagicMock, Mock, patch
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from multisim_unified_mcp import native_worker
 from multisim_unified_mcp.native_worker import (
@@ -49,6 +50,46 @@ class NativeWorkerStartupTest(TestCase):
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(process.returncode, 23, process.stderr)
+
+
+class NativeDialogTest(IsolatedAsyncioTestCase):
+    async def test_existing_dialog_prevents_dispatch(self):
+        call = AsyncMock()
+        guarded = native_worker.guard_editor_tool_calls(Mock(process=Mock(pid=123)), call)
+        with patch.object(native_worker, "blocking_editor_dialog", return_value="Save changes?") as scan:
+            result = await guarded("native_save_copy", {})
+        scan.assert_called_once_with(123)
+        call.assert_not_awaited()
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.structured_content["code"], "native_dialog")
+        self.assertEqual(result.structured_content["dialog_title"], "Save changes?")
+        self.assertFalse(result.structured_content["in_flight"])
+
+    async def test_dialog_during_write_returns_promptly_without_repeating_the_write(self):
+        release = asyncio.Event()
+        dialog = None
+
+        async def call(name, arguments, context):
+            nonlocal dialog
+            if name == "native_save_copy":
+                dialog = "Overwrite?"
+                await release.wait()
+            return name
+
+        upstream = AsyncMock(side_effect=call)
+        guarded = native_worker.guard_editor_tool_calls(Mock(process=Mock(pid=123)), upstream, poll_interval=0.01)
+        with patch.object(native_worker, "blocking_editor_dialog", side_effect=lambda _: dialog):
+            result = await asyncio.wait_for(guarded("native_save_copy", {}), timeout=1)
+            self.assertTrue(result.structured_content["in_flight"])
+            self.assertEqual(result.structured_content["code"], "native_dialog")
+            dialog = None
+            blocked = await guarded("native_save_copy", {})
+            self.assertEqual(blocked.structured_content["code"], "native_operation_pending")
+            upstream.assert_awaited_once()
+            self.assertEqual(await guarded("native_runtime_status", {}), "native_runtime_status")
+            release.set()
+            await asyncio.sleep(0)
+            self.assertEqual(await guarded("native_get_circuit_state", {}), "native_get_circuit_state")
 
 
 class WorkingOutputTest(TestCase):

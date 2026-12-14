@@ -43,7 +43,7 @@ class F5Arguments(BaseModel):
 VERIFY_F5_TOOL = types.Tool(
     name="native_verify_f5_cases",
     description=(
-        "Verify a truth table in the active native Multisim project using F5 switches and red logic indicators. "
+        "Verify a truth table in the active native Multisim project using F5 switches and red, green, blue or orange logic indicators. "
         "Compares one sample after the requested simulated interval. This does not detect stability. "
         "Starts F5 if stopped, restores the original switches, and stops F5 if it started it."
     ),

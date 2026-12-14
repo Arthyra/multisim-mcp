@@ -52,7 +52,12 @@ function readLogicIndicators(refs, tree) {
   const read = method("Od101dll.dll", "?GetSubComponentPrp@CIITSymbolComp@@",
     "uint", ["pointer", "int", "int", "pointer"]);
   const indicators = refs.map(ref => {
-    const symbol = logicSymbol(ref, "PROBE_DIG_RED");
+    const found = component(ref);
+    const model = parameterInfo({ref: found.id}).info[1];
+    if (!["PROBE_DIG_RED", "PROBE_DIG_GREEN", "PROBE_DIG_BLUE", "PROBE_DIG_ORANGE"].includes(model)) {
+      throw new Error(ref + " is not a supported stock digital indicator: " + model);
+    }
+    const symbol = ptr(found.id);
     // The stock indicator's rays are positions 7–14 in its definition
     // and slots 6–13 in the runtime graphics accessor.
     const rays = Array.from({length: 8}, (_, index) => read(symbol, 0, 6 + index, tree));

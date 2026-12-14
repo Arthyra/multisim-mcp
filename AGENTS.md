@@ -8,6 +8,7 @@
 - For a new drawing, place parts from their actual pin connections before routing. Order switches by destination pin, align repeated branches, and reserve space for shared trunks and labels. Keep supply leads short. Use `native_plan_sheet_layout` with `planned_nets` and `wire_planned_nets=true` to consider placement and routing together for unwired parts.
 - Before fixing block positions, trace the main signal flow, the supply branches and feedback paths. Count the lines between blocks and leave room for their bends, spacing and labels. Put nearby control parts close to their loads. Leave a separate path for feedback when it would otherwise cross a group of forward signals.
 - For an existing drawing, view the complete native schematic with `native_export_image` without `output_path`. Identify the affected parts or nets and what the correction should achieve. Lock parts the user wants in place. Keep the existing drawing when the available candidates leave it harder to read.
+- When changing the logic of an existing block, record the new pin groups, including feedback and supplies. Keep neighboring parts fixed. Preview placement and routing together with `native_plan_sheet_layout`, using `replace_wire_ids` for obsolete wires and `planned_nets` with `wire_planned_nets=true` for new connections. Review the projected routes through the whole affected block before applying. If no candidate is acceptable, revise the placement or draft explicit routes before changing the working copy.
 
 | What you see | What to try |
 | --- | --- |
@@ -18,7 +19,7 @@
 | Several branches of the same net repeat a run | Preview one shared trunk with `native_simplify_branches`. Use `native_plan_parallel_trunk` for aligned supply taps. Put each junction where the tap visibly leaves the trunk. |
 
 - Compare the same region at the same scale. Treat ambiguous connections and lines through symbols or labels as defects. Compare clean crossings, parallel spacing, bends and length together. Accept a single clear orthogonal crossing when eliminating it would add a long detour. Check nearby unchanged wires and labels before picking a candidate.
-- Apply the chosen plan on the same working copy. Use native junctions at visible branches. For manual rerouting, read the current connector coordinates and use `route_wire` in `native_edit_batch`. Use `repair_wire_geometry` when endpoints are misaligned.
+- Apply the chosen plan on the same working copy. Use native junctions at visible branches. Component moves preserve connections and can retain old bends. For manual rerouting, use `route_wire` in `native_edit_batch` with the connector coordinates after the move. Deleting wires can remove orphaned junctions automatically. Refresh the native state before deleting any leftover junction. Use `repair_wire_geometry` when endpoints are misaligned.
 - Keep short local signal paths visible. Use a real net label for a long connection when the task permits it and the label makes both endpoints easier to find. Verify hidden stock power pins against their assigned nets. When the assignment requires visible power wiring, use the actual supply pins and native wires.
 
 ### Examples from Multisim

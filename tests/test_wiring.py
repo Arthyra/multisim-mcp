@@ -284,6 +284,18 @@ class SheetLayoutTest(TestCase):
         self.assertEqual(best['planned_routes'], [{'net': 'address', 'source': ['A', '1'], 'target': ['B', '1'],
                                                   'points': [{'x': 72, 'y': 36}, {'x': 90, 'y': 36}]}])
 
+    def test_unwired_alignment_also_moves_a_multi_pin_part(self):
+        self.state['wires'] = []
+        a, b, *_ = self.state['components']
+        a['pins'][0]['name'] = '1'
+        b['pins'][0]['name'] = '1'
+        a['pins'].append({'name': '2', 'id': 'a2', 'x': 27, 'y': 9})
+        result = plan_unwired_sheet(self.state, {'data': [('A', '1'), ('B', '1')]}, {'A'},
+                                   lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []})
+        best = next(candidate for candidate in result['candidates'] if candidate['name'] == result['recommended'])
+        self.assertEqual(best['moves'], {'A': (0, 18)})
+        self.assertEqual(best['metrics']['bends'], 0)
+
     def test_rejects_planned_pins_shared_across_nets(self):
         self.state['wires'] = []
         for part in self.state['components']:
@@ -299,6 +311,21 @@ class SheetLayoutTest(TestCase):
         self.assertEqual(review_reasons(candidate, previous, {('ambiguous_wire_touch',)}),
                          ['label_contacts', 'ambiguous_wire_touch', 'increased_parallel_crowding'])
         self.assertEqual(review_reasons({**previous, 'bends': 2}, previous, set()), [])
+
+    def test_replacement_keeps_existing_bad_approach_visible_without_blocking_new_net(self):
+        a, b, c = self.state['components']
+        for part in (a, b, c):
+            part['pins'][0]['name'] = '1'
+        self.state['wires'] = [wire('old', [(27, 69), (27, 87), (63, 87)], 'C', 'tap')]
+        self.state['wires'][0]['target'].update(component_id=None, ref=None)
+        result = plan_unwired_sheet(self.state, {'new': [('A', '1'), ('B', '1')]}, set(),
+                                   lambda *_: False, lambda a, b, _: [a, b], lambda *_: {'issues': []},
+                                   replacing=True)
+        self.assertEqual(result['existing_layout_issues']['wrong_pin_approaches'], 1)
+        self.assertIsNotNone(result['recommended'])
+        self.assertEqual(review_reasons(result['baseline'], None,
+                                       {('wrong_pin_approaches', 'planned:0', 'A')}, replacing=True),
+                         ['wrong_pin_approaches'])
 
     def test_unwired_planner_tries_block_moves_and_reports_blocked_recommendations(self):
         self.state['wires'] = []
@@ -462,6 +489,21 @@ class LocalRoutingTest(TestCase):
         with self.assertRaisesRegex(ValueError,'explicitly unlocked'):
             plan_local_placement(state,lambda *_: False,no_route,['U2'],extra_wire_ids=['b'],
                                  candidates={'move_locked':{'U1':(9,0)}})
+
+    def test_large_placement_scores_all_routes_without_combinatorial_search(self):
+        a = wire('a', [(18,27),(36,27),(36,45),(81,45)], 'U1','U2')
+        neighbors = [wire(str(i), [(18,81+i*18),(81,81+i*18)]) for i in range(16)]
+        state = {'wires': [a, *neighbors], 'components': [
+            {'id':'U1','ref':'U1','body_bounds':dict(left=0,top=18,right=9,bottom=36)},
+            {'id':'U2','ref':'U2','body_bounds':dict(left=90,top=36,right=99,bottom=54)},
+        ], 'page': {'bounds': dict(left=0,top=0,right=108,bottom=384)}}
+        result = plan_local_placement(state, lambda *_: False, lambda a, b, _: [a, b], ['U2'],
+                                      extra_wire_ids=[w['id'] for w in neighbors],
+                                      candidates={'align': {'U2': (0,-18)}})
+        self.assertEqual(len(result['selected_wire_ids']), 17)
+        self.assertFalse(result['fixed']['rerouting_searched'])
+        self.assertEqual(result['recommended'], 'align')
+        self.assertEqual(result['candidates'][0]['metrics']['local']['bends'], 0)
 
 
 class GroupLayoutTest(TestCase):

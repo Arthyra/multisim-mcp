@@ -6,6 +6,15 @@ An unofficial local MCP integration for NI Multisim, focused on helping AI assis
 
 [Open the quick-start guide](QUICKSTART.md#english)
 
+## What's new in v0.9.0
+
+- New sheets and working copies show symbol pin names and footprint pin numbers by default. Set `show_pins=false` to keep the original settings. Global Multisim preferences stay unchanged.
+- Place gates A through D in one 74LS00N package, check physical pin numbers and preview local analog ground connections.
+- Compare direct and reset startup one beat at a time in F5. Sweep RLC values and measure period, frequency and duty cycle from transient voltage traces.
+- Initial layout planning compares pin order, wire crossings and page bounds. After a numeric analysis crash, the gateway attempts to recover its own isolated copy.
+
+Reconnect the MCP client after upgrading. Custom Speaker panels still require manual playback. See the [lab guide](QUICKSTART.md#lab-workflows).
+
 ## Schematic routing
 
 - **Plan placement from pin connections.** Whole-sheet planning can infer component groups from native connectivity or use groups and locked positions you specify. It compares placements and routing corridors to reduce bends, crossings, and tight parallel runs.
@@ -21,7 +30,7 @@ An unofficial local MCP integration for NI Multisim, focused on helping AI assis
 ## Compatibility and limits
 
 - Real tests verified 32-bit NI Multisim `14.3.3.0` on 64-bit Windows, with `multisim.exe` file version `14.3.1500.0`. The installer checks the file version. Native verifies the fingerprints of key modules before use. See the [compatibility matrix](QUICKSTART.md#multisim-143-compatibility) for patch and edition coverage.
-- Automatic switch and indicator operations support `INTERACTIVE_DIGITAL_CONSTANT` and `PROBE_DIG_RED`. Truth-table rows are sampled after a fixed simulated interval. Verify timing behavior separately.
+- Use `INTERACTIVE_DIGITAL_CONSTANT` with red, green, blue or orange digital probes. Use `native_verify_sequence` for timed F5 samples and `native_measure_signal` for complete cycles in transient data.
 - The routing planner compares a finite set of candidates. Review the result on a working copy, paying particular attention to feedback loops, power rails, and manually routed areas.
 - COM numerical analysis uses the Windows automation interface. Logic checks on saved COM cases are intended for combinational circuits with held inputs. Native and COM run in separate processes behind one stdio MCP connection.
 

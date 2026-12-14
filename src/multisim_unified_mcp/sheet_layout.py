@@ -101,7 +101,9 @@ def block_proposals(state, blocks, fixed_refs):
     if not members or any(not refs for refs in blocks.values()) or len(set(members)) != len(members):
         raise ValueError('Provide nonempty blocks with each component in at most one block')
     if any(len(parts[ref]) != 1 for ref in set(members) | set(fixed_refs)):
-        raise ValueError('Use unambiguous component references from the active sheet')
+        invalid = sorted(ref for ref in set(members) | set(fixed_refs) if len(parts[ref]) != 1)
+        raise ValueError(f'Use unambiguous component references from the active sheet: {invalid}. '
+                         'Use planning_ref from native_pin_table.')
     owner = {ref: block for block, refs in blocks.items() for ref in refs}
     unlocked = set(members) - set(fixed_refs)
     route_scope = {wire['id'] for wire in state['wires'] if any(
@@ -291,11 +293,14 @@ def sheet_canvas(state, canvas):
 
 
 def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_path, check_layout):
+    from .drawing_review import route_cost, supply_trials
     proposals = block_proposals(state, blocks, fixed_refs)
     movable = {ref for refs in blocks.values() for ref in refs} - set(fixed_refs)
     single_pin = {part['ref'] for part in state['components'] if len(part['pins']) == 1 and part['ref'] in movable}
     proposals.extend({'name': f"{hint['ref']}:align_lead", 'moves': {hint['ref']: (hint['dx'], hint['dy'])}}
                      for hint in pin_alignment_hints(state, single_pin))
+    trials = supply_trials({c['ref']: c for c in state['components']}, state['wires'], movable)
+    proposals.extend(dict(name=name, moves=offsets) for name, offsets in trials.items())
     baseline_issues = checked_layout_issues(state, check_layout, intersects)
     expanded, sheet_edit = sheet_canvas(state, canvas)
 
@@ -311,6 +316,7 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                                if route['points'] != original_paths[route['wire_id']]]
         drawing = preview_route_state(expanded, candidate['moves'], candidate.get('junction_moves', {}),
                                       candidate['routes'])
+        candidate['quality'] = route_cost(drawing)
         introduced = checked_layout_issues(drawing, check_layout, intersects) - baseline_issues
         if introduced:
             candidate['reason'] = 'New layout issues: ' + ', '.join(sorted({issue[0] for issue in introduced}))
@@ -443,7 +449,10 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
         if seed['name'] == name:
             candidates.append(seed)
             improved.append(seed)
-    ranked = sorted(improved, key=lambda c: (rank(c['metrics']), len(c['moves'])))
+    original_cost = route_cost(state)['cost']
+    ranked = sorted((c for c in improved if rank(c['metrics'])[:5] < rank(baseline)[:5]
+                     or c['quality']['cost'] <= original_cost),
+                    key=lambda c: (rank(c['metrics'])[:5], c['quality']['cost'], rank(c['metrics']), len(c['moves'])))
     best = ranked[0] if ranked else None
     return {'baseline': baseline, 'recommended': best['name'] if best else None,
             'ranked': [candidate['name'] for candidate in ranked],

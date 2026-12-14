@@ -69,6 +69,30 @@ TOOLS = {
         "native_run_analysis",
         "native_run_ac_sweep",
         "native_read_waveform",
+        "native_measure_waveform",
+        "native_verify_waveform",
+        "native_run_parameter_sweep",
+        "native_simulation_settings",
+        "native_configure_interactive",
+        "native_session_changes",
+        "native_analysis_status",
+        "native_diagnostics",
+        "native_undo",
+        "native_redo",
+        "native_select_project",
+        "native_auto_fit_page",
+        "native_diagnose_simulation",
+        "native_verify_sequence",
+        "native_compare_startup",
+        "native_distribute_ground",
+        "native_capture_digital_trace",
+        "native_measure_signal",
+        "native_waveform_audio",
+        "native_pin_table",
+        "native_pin_display",
+        "native_speaker_panel",
+        "native_capture_speaker",
+        "native_recovery_checkpoint",
     ),
     "com": (
         "runtime_status",
@@ -79,6 +103,7 @@ TOOLS = {
         "enum_inputs",
         "enum_outputs",
         "run_transient",
+        "probe_sweep",
         "run_ac_sweep",
         "run_dc_operating_point",
         "report_netlist",
@@ -106,6 +131,21 @@ PLACEMENT_GUIDANCE = (
     "Align single-pin switches and indicators with the pins or junctions they serve. Leave at least two "
     "grid steps between long parallel tracks where space permits. For placed but unwired parts, use "
     "native_plan_sheet_layout with planned_nets and wire_planned_nets=true to preview placement and routing together."
+)
+REWIRE_GUIDANCE = (
+    "When changing the logic of an existing block, record its intended pin groups, including feedback and supplies. "
+    "Keep neighboring parts fixed and preview placement and the new routes together with native_plan_sheet_layout. "
+    "Pass replace_wire_ids for the obsolete wires and planned_nets with wire_planned_nets=true for the new connections. "
+    "Review the existing layout findings and any new issues before applying. If there is no acceptable plan, "
+    "revise the placement or draft explicit routes "
+    "before editing the working copy."
+)
+BATCH_GUIDANCE = (
+    "To share a 74LS00N package, place gate A first, then pass package_ref (e.g. U1) and gate_index "
+    "2, 3 or 4 to place_component without a new reference. Check native_pin_table. "
+    "Component moves preserve electrical connections and may retain old bends. When rerouting, include explicit "
+    "route_wire points at the moved pin coordinates. Deleting wires can automatically remove their orphaned junctions. "
+    "Delete the obsolete wires first and refresh the native state before attempting to remove any leftover junction."
 )
 ROUTING_GUIDANCE = (
     "For an existing drawing, view the full schematic first and name the defect a change should fix. "
@@ -200,8 +240,8 @@ async def serve(backends: dict[str, Backend]) -> None:
             "native_save_source": DELIVERY_GUIDANCE,
             "native_export_image": DELIVERY_GUIDANCE,
             "native_apply_layout_plan": f"{DELIVERY_GUIDANCE} {LAYOUT_REVIEW_GUIDANCE} {VERIFICATION_GUIDANCE}",
-            "native_edit_batch": PLACEMENT_GUIDANCE,
-            "native_plan_sheet_layout": PLACEMENT_GUIDANCE,
+            "native_edit_batch": f"{REWIRE_GUIDANCE} {BATCH_GUIDANCE}",
+            "native_plan_sheet_layout": f"{PLACEMENT_GUIDANCE} {REWIRE_GUIDANCE}",
             "native_plan_local_routing": (
                 f"{ROUTING_GUIDANCE} Use include_neighbors=true when a nearby wire limits the route, "
                 "and preview before applying a change."
@@ -218,6 +258,12 @@ async def serve(backends: dict[str, Backend]) -> None:
             "native_simplify_branches": (
                 "Trace the source and taps on one native net. Preview a shared trunk when several branches duplicate "
                 "the same run, and use a junction where each tap leaves the trunk."
+            ),
+            "native_distribute_ground": "Preview only for a long analog ground rail. Leave short connections alone.",
+            "com_probe_sweep": (
+                "Use a separate idle COM session with a saved single-sheet design and no existing probes. "
+                "Pick an interior wire point away from junctions. Returns period, frequency and duty cycle. "
+                "Choose duration for multiple cycles after start_s. Never disconnect another session to run this."
             ),
             "native_check_netlist": VERIFICATION_GUIDANCE,
             "native_check_layout": LAYOUT_REVIEW_GUIDANCE,
@@ -301,14 +347,17 @@ async def serve(backends: dict[str, Backend]) -> None:
                 "Close disposable tabs with native_close_copy and their exact discard_copy_path. "
                 "Use Native for editing and supported simulations. "
                 "Verify electrical connectivity with native nets or a netlist and inspect layout separately. "
-                f"{PLACEMENT_GUIDANCE} {ROUTING_GUIDANCE} "
+                f"{PLACEMENT_GUIDANCE} {REWIRE_GUIDANCE} {ROUTING_GUIDANCE} "
                 "Use native junctions at visible branches. Use native_plan_local_routing for fixed positions "
                 "and native_plan_local_placement for small moves. Pass crowded_crossing_region wire_ids from "
                 "native_check_layout to native_plan_local_placement to infer nearby movable parts. "
                 "Apply reviewed plans with native_apply_layout_plan on the same working copy. "
                 f"{LAYOUT_REVIEW_GUIDANCE} "
                 f"{VERIFICATION_GUIDANCE} Use native_verify_f5_cases to compare real indicators with the expected truth table. "
-                "Use native_run_analysis or native_run_ac_sweep and native_read_waveform for numerical analysis. "
+                "Inspect native_check_layout quality, supply detours and page bounds before delivery. "
+                "For startup-sensitive logic use native_compare_startup for a reset comparison or native_verify_sequence for one trace. "
+                "Use native_run_analysis, native_measure_signal or native_run_parameter_sweep for quantitative checks. "
+                "Do not equate waveform audio with XLV1 playback. "
                 "Use handoff_to_com when COM is required or for a cross-check. It stops, saves and releases "
                 "the active file and opens it in COM. Disconnect COM before returning to Native editing."
             ),

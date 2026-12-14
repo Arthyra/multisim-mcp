@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from base64 import b64encode
 import ctypes
 from ctypes import wintypes
@@ -117,6 +118,102 @@ def show_owned_editor(host):
         show.argtypes = [wintypes.HWND, ctypes.c_int]
         show.restype = wintypes.BOOL
         show(hwnd, 4)  # SW_SHOWNOACTIVATE
+
+
+@cache
+def dialog_window_api():
+    user = ctypes.WinDLL("user32")
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    for name, args, result in (
+        ("EnumWindows", [callback_type, wintypes.LPARAM], wintypes.BOOL),
+        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+        ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("IsWindowEnabled", [wintypes.HWND], wintypes.BOOL),
+        ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
+        ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+        ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+    ):
+        fn = getattr(user, name)
+        fn.argtypes, fn.restype = args, result
+    return user, callback_type
+
+
+def blocking_editor_dialog(pid):
+    """Read a visible Win32 dialog belonging to this editor with a disabled owner."""
+    user, callback_type = dialog_window_api()
+    title = None
+    window_pid = wintypes.DWORD()
+
+    @callback_type
+    def visit(hwnd, _):
+        nonlocal title
+        if not user.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid)) or window_pid.value != pid:
+            return True
+        if not user.IsWindowVisible(hwnd) or not user.IsWindowEnabled(hwnd):
+            return True
+        owner = user.GetWindow(hwnd, 4)  # GW_OWNER
+        if not owner or user.IsWindowEnabled(owner):
+            return True
+        if not user.GetWindowThreadProcessId(owner, ctypes.byref(window_pid)) or window_pid.value != pid:
+            return True
+        value = ctypes.create_unicode_buffer(256)
+        if not user.GetClassNameW(hwnd, value, len(value)) or value.value != "#32770":
+            return True
+        title = value.value if user.GetWindowTextW(hwnd, value, len(value)) else "Untitled dialog"
+        return False
+
+    user.EnumWindows(visit, 0)
+    return title
+
+
+def guard_editor_tool_calls(host, call_tool, *, poll_interval=0.25):
+    """Report modal dialogs without cancelling a dispatched Native operation."""
+    from mcp.types import CallToolResult, TextContent
+
+    pending = None
+
+    def blocked(name, title, in_flight):
+        if title is not None:
+            message = f'Multisim is waiting for its "{title}" dialog. Review and close it in Multisim.'
+        else:
+            message = "The previous Native operation is still running."
+        if in_flight:
+            message += " It may still complete. Inspect the active document and output before repeating it."
+        details = []
+        if title and host.process:
+            from multisim_unified_mcp.instrument_panel import dialog_text
+            try:
+                details = dialog_text(host.process.pid, title)
+            except (ImportError, OSError, RuntimeError):
+                details = []
+        return CallToolResult(is_error=True, content=[TextContent(type="text", text=message)],
+                              structured_content={"code": "native_dialog" if title is not None else "native_operation_pending",
+                                                  "error": message, "dialog_title": title, "in_flight": in_flight,
+                                                  "operation": name, "dialog_messages": details})
+
+    def dialog():
+        process = host.process
+        return blocking_editor_dialog(process.pid) if process is not None else None
+
+    async def guarded(name, arguments, context=None):
+        nonlocal pending
+        if name == "native_runtime_status":
+            return await call_tool(name, arguments, context)
+        if pending is not None and not pending.done():
+            return blocked(pending.get_name(), dialog(), True)
+        title = dialog()
+        if title is not None:
+            return blocked(name, title, False)
+        task = pending = asyncio.create_task(call_tool(name, arguments, context), name=name)
+        # The caller may already have received a modal error when the operation settles.
+        task.add_done_callback(lambda finished: finished.exception() if not finished.cancelled() else None)
+        while not (await asyncio.wait({task}, timeout=poll_interval))[0]:
+            title = dialog()
+            if title is not None:
+                return blocked(name, title, True)
+        return task.result()
+
+    return guarded
 
 
 def distant_power_labels(components, wires, page, intersects):
@@ -252,12 +349,58 @@ class EditorFrida:
         return getattr(self.frida, name)
 
 
+def ensure_scratch_stopped(host, managed):
+    if host.interactive_status()['state_name'] not in ('running', 'paused'):
+        return
+    if host.owned and managed and host.numeric_session_used:
+        if host.control_interactive('stop', 10).get('transition_confirmed'):
+            return
+    raise ValueError('Stop interactive simulation before discarding the working copy')
+
+
+def protected_analysis(host, run, *args, **kwargs):
+    """Recover only a crashed, gateway-owned scratch editor. Never replay an analysis."""
+    with host.lock:
+        if not (host.owned and host.isolated and host.agent and host.process
+                and host.process.poll() is None) or kwargs.get('save_to_source'):
+            return run(*args, **kwargs)
+        checkpoint = host.checkpoint()
+        try:
+            return run(*args, **kwargs)
+        except RuntimeError as failure:
+            if 'script has been destroyed' in str(failure) and host.process:
+                import time
+                for _ in range(20):
+                    if host.process.poll() is not None:
+                        break
+                    time.sleep(.1)
+            if not host.process or host.process.poll() is None:
+                from multisim_unified_mcp.lab_tools import output_warnings
+                try:
+                    warnings = output_warnings(host.call('circuitState'))
+                except RuntimeError:
+                    raise failure
+                if warnings:
+                    raise RuntimeError(f'{failure}. Check DC return paths: {warnings}') from failure
+                raise
+            path = checkpoint['path']
+            try:
+                host.close()
+                host.open_recovery(checkpoint, checkpoint['document'])
+                host.handle_generation += 1
+            except Exception as recovery_error:
+                raise RuntimeError(f'{failure}. Recovery failed: {recovery_error}. Checkpoint: {path}') from failure
+            raise RuntimeError(f'{failure}. Reopened pre-analysis snapshot {path}. '
+                               'Refresh handles. No simulation results were verified.') from failure
+
+
 def main() -> None:
     import frida
     from multisim_native_mcp import __version__
     from multisim_native_mcp import bridge, server, service
     from multisim_unified_mcp.layout_workflow import (
         apply_reviewed_layout, layout_identity, placement_operations, register_layout_plan,
+        preview_wire_replacements,
     )
 
     layout_plans = {}
@@ -303,6 +446,12 @@ def main() -> None:
 
     bridge.NativeHost._open = open_editor
 
+    upstream_analysis = server.host.run_analysis
+
+    def run_analysis(*args, **kwargs):
+        return protected_analysis(server.host, upstream_analysis, *args, **kwargs)
+
+    server.host.run_analysis = run_analysis
     upstream_create = server.host.create
 
     def create_editor(title="Circuit", output_path=None):
@@ -318,6 +467,24 @@ def main() -> None:
     def editor_script():
         logic_profile_matches.cache_clear()
         source = reuse_editor_views(upstream_script())
+        signature = 'function sheetDisplaySettings(args={}) {'
+        if source.count(signature) != 1:
+            raise RuntimeError('Unsupported native sheet display implementation')
+        source = source.replace(signature, 'function sheetDisplaySettings(args={}, keysOverride=null) {'
+                                'const sheetDisplayKeys=keysOverride || defaultDisplayKeys;')
+        source = source.replace('const sheetDisplayKeys={show_grid:', 'const defaultDisplayKeys={show_grid:')
+        source = source.replace('const sharedPower=/^(VDD|','const sharedPower=/^(GROUND|VDD|')
+        factory = '(handler,out,name,1,1,d.graph,treeInstance(),1,0,ptr(0),ptr(0),record)'
+        if source.count(factory) != 1:
+            raise RuntimeError('Unsupported component factory')
+        source = source.replace(factory, factory.replace('name,1,1', 'name,selectedGate(args),1'))
+        source = source.replace(",name=pathString(''),out=Memory.alloc(4)", ",name=pathString(packageName(args)),out=Memory.alloc(4)")
+        source = source.replace("if(c.ref!==ref)renameComponent({ref:c.id,new_ref:ref});",
+                                "if(args.package_ref)joinGate(c,args);else if(c.ref!==ref)renameComponent({ref:c.id,new_ref:ref});")
+        source = source.replace("if(components().components.some(c=>c.ref===args.new_ref))",
+                                "if(args.section!==gateToken && components().components.some(c=>c.ref===args.new_ref))")
+        source = source.replace('const metadata=parameterInfo({ref:c.id});',
+                                'applyPinDefaults(c);const metadata=parameterInfo({ref:c.id});')
         label_function = "function straightenComponentLabels(ref) {"
         if source.count(label_function) != 1:
             raise RuntimeError("The pinned native editor's label orientation code has changed")
@@ -349,20 +516,24 @@ def main() -> None:
 
     @server.server.tool()
     @server.checked
-    def native_open_copy(source_path: str, output_path: str | None = None, include_parameters: bool = False) -> dict:
-        """Open a comparison copy. Omit output_path for a system-temp working file. An explicit output_path must be an unused absolute .ms14 path. Results include the working path and circuit state."""
+    def native_open_copy(source_path: str, output_path: str | None = None, include_parameters: bool = False, show_pins: bool = True) -> dict:
+        """Open a comparison copy. Both pin name and number displays default on. Pass show_pins=false to preserve the source display. Omit output_path for a system-temp working file. An explicit output_path must be an unused absolute .ms14 path. Results include the working path and circuit state."""
         host = server.host
         with host.lock:
             opened = open_with_output(lambda path: host.open_copy(source_path, path), output_path, managed_copies)
+            if show_pins:
+                opened['pin_display'] = pin_display(host, True, True)
             return {**opened, "state": host.call("circuitState", {"include_parameters": include_parameters})}
 
     @server.server.tool()
     @server.checked
-    def native_create_circuit(output_path: str | None = None, title: str = "Circuit") -> dict:
-        """Create a native .ms14 design. Omit output_path for a working file in the system temp directory, or give an unused absolute path for an intended deliverable."""
+    def native_create_circuit(output_path: str | None = None, title: str = "Circuit", show_pins: bool = True) -> dict:
+        """Create a native .ms14 design. Both pin name and number displays default on. Use show_pins=false to keep template settings. Omit output_path for a working file in the system temp directory, or give an unused absolute path for an intended deliverable."""
         host = server.host
         with host.lock:
             opened = open_with_output(lambda path: host.create(title, path), output_path, managed_copies)
+            if show_pins:
+                opened['pin_display'] = pin_display(host, True, True)
             return {**opened, "state": host.call("circuitState")}
 
     @server.server.tool()
@@ -390,13 +561,12 @@ def main() -> None:
             if (save_changes or not copy.is_absolute() or copy.suffix.lower() != '.ms14'
                     or host.working is None or copy.resolve() != host.working):
                 raise ValueError('Use save_changes=false and the exact active working copy path')
-            if host.interactive_status()['state_name'] in ('running', 'paused'):
-                raise ValueError('Stop interactive simulation before discarding the working copy')
             if host.owned:
                 projects = host.call('projects')['projects']
                 if len(projects) != 1 or Path(projects[0]['path']).resolve() != copy.resolve():
                     raise ValueError('The owned editor must contain only the working copy')
-            else:
+            ensure_scratch_stopped(host, copy.resolve() in managed_copies)
+            if not host.owned:
                 host.call('discardWorkingDocument', {'path': str(copy.resolve())})
             result = host.finish(False)
             return {**result, 'document_closed': True,
@@ -418,7 +588,7 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_get_circuit_state(include_parameters: bool = False, check_power: bool = False) -> dict:
-        """Read selected-sheet geometry, components, wires, and hidden power pins with native node names. check_power=true runs native netlist diagnostics for missing global supplies and requires F5 to be stopped. Coordinates are sheet units (96 per inch)."""
+        """Read selected-sheet geometry, components, wires, visible pins with physical_number when available, and hidden power pins with native node names. check_power=true runs native netlist diagnostics for missing global supplies and requires F5 to be stopped. Coordinates are sheet units (96 per inch)."""
         netlist = None
         if check_power:
             with server.host.lock:
@@ -469,6 +639,10 @@ def main() -> None:
                      if issue['kind'] == 'wire_crosses_component'}
         warnings.extend(issue for issue in wire_body_clearance_issues(data['components'], data['wires'], intersects)
                         if (issue['wire'], issue['component']) not in crossings)
+        from multisim_unified_mcp.drawing_review import score_sheet
+        result["quality"] = score_sheet(data, result["issues"] + warnings)
+        if result["quality"]["page"]["off_page"]:
+            warnings.append(dict(kind="off_page", severity="warning", suggestion="native_auto_fit_page"))
         result["issues"].extend(warnings)
         result["warnings"] += len(warnings)
         result["passed"] = not result["issues"]
@@ -691,7 +865,7 @@ def main() -> None:
                                     wire_ids: list[str] | None = None,
                                     candidates: dict[str, dict[str, tuple[int,int]]] | None = None,
                                     fixed_refs: list[str] | None = None) -> dict:
-        """Preview joint placement and routing for 1–3 movable parts. Pass only wire_ids from a crowded crossing region to infer movable feeders and nearby junctions. fixed_refs locks parts in that mode. With explicit movable_refs, wire_ids can add stationary-end wires. Compare with fixed placement. Apply a reviewed candidate with native_apply_layout_plan."""
+        """Preview joint placement and routing for 1–3 movable parts. Pass only wire_ids from a crowded crossing region to infer movable feeders and nearby junctions. fixed_refs locks parts in that mode. With explicit movable_refs, wire_ids can add stationary-end wires. For more than 16 affected wires, compare translated routes against the existing fixed drawing without searching fixed-position route combinations. Apply a reviewed candidate with native_apply_layout_plan."""
         from multisim_native_mcp.layout import check_layout, intersects, orthogonal_path
         from multisim_unified_mcp.sheet_layout import sheet_unit_references
         from multisim_unified_mcp.sheet_routing import crossing_placement_candidates, rank_crossing_placements
@@ -731,8 +905,10 @@ def main() -> None:
                                  canvas: tuple[int, int] | None = None,
                                  supply_load_pins: dict[str, str] | None = None,
                                  planned_nets: dict[str, list[tuple[str, str]]] | None = None,
-                                 wire_planned_nets: bool = False) -> dict:
-        """Preview whole-sheet placement and wiring on a working copy. Before wiring, pass planned_nets as {name: [[ref, pin], ...]} with the driving pin first. Preview straight and staggered placements and the paths for each planned net. By default the plan moves parts and preserves existing connections. With wire_planned_nets=true, the plan also connects the free pins, sharing routes at native junctions. Use visible unit labels such as U1A and fixed_refs to lock parts."""
+                                 wire_planned_nets: bool = False,
+                                 replace_wire_ids: list[str] | None = None,
+                                 auto_canvas: bool = True, optimize_power: bool = True) -> dict:
+        """Preview placement and wiring on a working copy. Auto-grow to a standard page and compare shorter local supply leads unless disabled. Explicit canvas and fixed_refs take precedence. Pass planned_nets as {name: [[ref, pin], ...]} with the driving pin first. To change existing logic, also pass wire_planned_nets=true and the current IDs of obsolete wires in replace_wire_ids. Review the projected layout before applying. Planned pins must be free after removing the selected wires. List wires only because Multisim cleans up orphaned junctions. Unlisted wires remain connected. Use planning_ref from native_pin_table and fixed_refs to lock parts."""
         from multisim_native_mcp.layout import check_layout, intersects, orthogonal_path
         from multisim_unified_mcp.network_routing import planned_network_operations
         from multisim_unified_mcp.prewire_layout import plan_unwired_sheet
@@ -745,11 +921,29 @@ def main() -> None:
         with host.lock:
             if wire_planned_nets and not planned_nets:
                 raise ValueError('wire_planned_nets requires planned_nets')
+            if replace_wire_ids and not wire_planned_nets:
+                raise ValueError('replace_wire_ids requires planned_nets and wire_planned_nets=true')
             original = host.call('circuitState')
             state, component_ids = sheet_unit_references(original)
+            removals = []
+            if replace_wire_ids:
+                state, removals = preview_wire_replacements(state, replace_wire_ids)
+            from multisim_unified_mcp.drawing_review import fit_page
+            if canvas is None and auto_canvas:
+                sizing = fit_page(state)
+                if any(sizing['shift_required']):
+                    raise ValueError(f"Move left/top overflow onto the sheet first: {sizing['shift_required']}")
+                canvas = tuple(sizing['canvas'])
             inferred = blocks is None
             if inferred:
                 blocks, power_refs = infer_layout_blocks(state)
+                if optimize_power:
+                    for ref in sorted(power_refs):
+                        blocks.setdefault('supply:' + ref, [ref])
+                else:
+                    fixed_refs = sorted(set(fixed_refs or ()) | set(power_refs))
+            elif not optimize_power:
+                _, power_refs = infer_layout_blocks(state)
                 fixed_refs = sorted(set(fixed_refs or ()) | set(power_refs))
             if planned_nets is not None:
                 if supply_load_pins is not None:
@@ -759,16 +953,21 @@ def main() -> None:
                 if (refs | set(fixed_refs or ())) - {part['ref'] for part in state['components']}:
                     raise ValueError('Use unambiguous component references from the active sheet')
                 result = plan_unwired_sheet(expanded, planned_nets, refs - set(fixed_refs or ()), intersects,
-                                            orthogonal_path, check_layout, blocks=blocks)
+                                            orthogonal_path, check_layout, blocks=blocks, replacing=bool(removals))
             else:
                 result, resize = plan_sheet_layout(state, blocks, fixed_refs or (), canvas, intersects,
                                                    orthogonal_path, check_layout)
+            if resize and not result['ranked'] and not planned_nets and not supply_load_pins:
+                result['candidates'].append(dict(name='resize_only', moves={}, routes=[]))
+                result['ranked'].append('resize_only')
             result.update(blocks=blocks, fixed_refs=fixed_refs or [], blocks_inferred=inferred)
+            if removals:
+                result['replaced_wire_ids'] = replace_wire_ids
             candidates = {candidate['name']: candidate for candidate in result['candidates']}
             branch_state = sheet_unit_references(host.call('branchState'))[0] if supply_load_pins else None
             for name in result['ranked']:
                 candidate = candidates[name]
-                operations = placement_operations(state, candidate, component_ids)
+                operations = [*removals, *placement_operations(state, candidate, component_ids)]
                 if resize:
                     operations.insert(0, resize)
                 if branch_state is not None:
@@ -780,7 +979,7 @@ def main() -> None:
                         continue
                     operations.extend(supply.pop('operations'))
                     candidate['supply'] = supply
-                expected = terminal_groups(original['wires'])
+                expected = terminal_groups(state['wires'])
                 if wire_planned_nets:
                     projected = preview_route_state(expanded, candidate['moves'], {}, candidate['routes'])
                     try:
@@ -867,7 +1066,7 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_read_logic_indicators(component_refs: list[str]) -> dict:
-        """Read the actual illuminated state of stock PROBE_DIG_RED indicators in F5."""
+        """Read the actual illuminated state of stock red, green, blue and orange PROBE_DIG indicators in F5."""
         require_logic_profile()
         return server.host.call("readLogicIndicators", {"refs": component_refs})
 
@@ -882,6 +1081,9 @@ def main() -> None:
             "input_refs": input_refs, "changes": changes, "indicator_refs": indicator_refs,
         })
 
+    from multisim_unified_mcp.lab_tools import install_lab_tools, pin_display
+    install_lab_tools(server, require_logic_profile, layout_plans, layout_identity, register_layout_plan, managed_copies)
+    server.server.call_tool = guard_editor_tool_calls(server.host, server.server.call_tool)
     server.main()
 
 

@@ -629,6 +629,30 @@ def pin_exit(end, body):
     return None
 
 
+def facing_pin_moves(parts, wires, movable_refs):
+    """Rank grid translations that align real pins which face each other."""
+    bodies = {part['ref']: part['body_bounds'] for part in parts
+              if {'left', 'top', 'right', 'bottom'} <= part.get('body_bounds', {}).keys()}
+    votes = defaultdict(int)
+    for wire in wires:
+        a, b = wire['source'], wire['target']
+        for pin, peer in ((a, b), (b, a)):
+            ref, other = pin.get('ref'), peer.get('ref')
+            if ref == other or ref not in movable_refs or ref not in bodies or other not in bodies:
+                continue
+            lead = pin_exit(pin, bodies[ref])
+            if not lead or pin_exit(peer, bodies[other]) != (-lead[0], -lead[1]):
+                continue
+            dx, dy = peer['x'] - pin['x'], peer['y'] - pin['y']
+            if dx * lead[0] + dy * lead[1] <= 0:
+                continue
+            offset = (0, dy) if lead[0] else (dx, 0)
+            distance = abs(offset[0]) + abs(offset[1])
+            if 0 < distance <= 144 and distance % 9 == 0:
+                votes[ref, offset] += 1
+    return sorted(votes, key=lambda item: (-votes[item], abs(item[1][0]) + abs(item[1][1]), item))
+
+
 def module_placement_proposals(state, refs):
     """Recognize parallel three-way branches between two selected stages and an indicator bank."""
     parts = {part['ref']: part for part in state['components'] if part['ref'] in refs}
@@ -1018,6 +1042,8 @@ def local_placement_candidates(state, refs, allowed_junctions):
     for ref in sorted(refs):
         for name,delta in (('left',(-36,0)),('right',(36,0)),('up',(0,-36)),('down',(0,36))):
             proposals.append({'name':f'{ref}_{name}', 'moves':{ref:delta}})
+    for ref, (dx, dy) in facing_pin_moves(state['components'], state['wires'], refs)[:6]:
+        proposals.append({'name': f'{ref}:align_pins:{dx}:{dy}', 'moves': {ref: (dx, dy)}})
 
     adjacent = defaultdict(set)
     for wire in state['wires']:
@@ -1056,7 +1082,9 @@ def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movab
         raise ValueError('Provide 1 to 16 candidates that move only explicitly unlocked objects')
     drafts = ([{'name':name,'moves':moves} for name,moves in candidates.items()] if candidates is not None else
               local_placement_candidates(state, refs, junctions))
-    current = plan_local_routing(state, intersects, scope)
+    search_local_routes = len(scope) <= 16
+    current = (plan_local_routing(state, intersects, scope) if search_local_routes else
+               {'baseline': plan_local_routing(state, intersects, scope, search=False), 'alternatives': []})
     global_ids = {w['id'] for w in state['wires']}
     baseline_global = plan_local_routing(state, intersects, global_ids, search=False)
 
@@ -1108,8 +1136,8 @@ def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movab
         if label_overlaps(projected) - original_label_overlaps:
             candidate['reason'] = 'Placement would introduce a label overlap'
             continue
-        replanned = plan_local_routing(projected,intersects,scope)
-        for changes in [option['changes'] for option in replanned['alternatives']] + [[]]:
+        alternatives = plan_local_routing(projected, intersects, scope)['alternatives'] if search_local_routes else []
+        for changes in [option['changes'] for option in alternatives] + [[]]:
             final_by_id = {route['wire_id']:route for route in chain(placement['routes'],changes)}
             routes = list(final_by_id.values())
             drawing = preview_route_state(state,moves,junction_moves,routes)
@@ -1123,7 +1151,8 @@ def plan_local_placement(state, intersects, orthogonal_path, movable_refs, movab
     best = min(feasible,key=lambda item:(rank(item['metrics']['local']),rank(item['metrics']['sheet']),
                len(item['moves'])+len(item.get('junction_moves',{}))),default=None)
     return {'selected_wire_ids':sorted(scope),'baseline':{'local':current['baseline'],'sheet':baseline_global},
-            'fixed':{'metrics':fixed_metrics,'routes':fixed['changes']},'candidates':results,
+            'fixed':{'metrics':fixed_metrics,'routes':fixed['changes'],'rerouting_searched':search_local_routes},
+            'candidates':results,
             'recommended':best['name'] if best else None}
 
 
@@ -1665,3 +1694,64 @@ def pin_alignment_hints(state, refs):
                            'estimated_bends_removed': baseline[0] - trial[0],
                            'estimated_length_change': trial[1] - baseline[1]})
     return result
+
+
+def grounded_groups(state):
+    grounds = {c['id'] for c in state['components'] if c['ref']=='0'}
+    grounded, other = set(), set()
+    for group in terminal_groups(state['wires']):
+        if any(ref in grounds for ref, _ in group):
+            grounded.update((ref, pin) for ref, pin in group if ref not in grounds)
+        else:
+            other.add(group)
+    return grounded, other
+
+
+def ground_plan(state):
+    parts = {p['id']:p for p in state['components']}
+    grounds = [p for p in parts.values() if p['ref']=='0']
+    if len(grounds)!=1 or len(grounds[0]['pins'])!=1:
+        raise ValueError('Select a sheet with one analog ground')
+    ground = grounds[0]
+    wires = state['wires']
+    net = wire_networks(wires).get(ground['pins'][0]['id'],set())
+    rail = [w for w in wires if w['source']['id'] in net]
+    if any(w.get('user_named') for w in rail):
+        raise ValueError('Named ground rails must be preserved')
+    def direct(w):
+        a,b = w['source'],w['target']
+        return all(t.get('component_id') in parts for t in (a,b)) and ground['id'] in (a['component_id'],b['component_id'])
+    kept = [w for w in rail if direct(w)]
+    if not kept:
+        raise ValueError('Keep one direct ground connection before splitting the remaining branches')
+    removed = [w for w in rail if w not in kept]
+    edits = [dict(operation='delete_object',arguments=dict(object_id=w['id'])) for w in removed]
+    drops = []
+    for w in removed:
+        for key in ('source','target'):
+            pin = w[key]
+            if not pin.get('ref') or pin['ref']=='0':
+                continue
+            part = parts[pin['component_id']]
+            x,y = pin['x'],pin['y']+27
+            if pin_exit(pin,part['body_bounds'])!=(0,1):
+                raise ValueError('Only downward ground branches can be split')
+            if not (18 <= x <= state['page']['bounds']['right']-18 and y+36 <= state['page']['bounds']['bottom']):
+                raise ValueError('Ground would extend off the page')
+            for box in [c['body_bounds'] for c in parts.values() if c!=part]:
+                if box['left']-18<=x<=box['right']+18 and box['top']<=y+36 and box['bottom']>=pin['y']:
+                    raise ValueError('Ground site blocked by a component')
+            if any(abs(d['x']-x)<36 and abs(d['y']-y)<63 for d in drops):
+                raise ValueError('Ground sites overlap')
+            for other in wires:
+                if other in removed:
+                    continue
+                for a,b in pairwise(other['points']):
+                    if min(a['x'],b['x'])<=x+15 and max(a['x'],b['x'])>=x-15 and min(a['y'],b['y'])<=y+36 and max(a['y'],b['y'])>=pin['y']:
+                        raise ValueError('Ground site blocked by a wire')
+            name = f'ground{len(drops)}'
+            drops.append(dict(ref=pin['ref'],pin=pin['pin'],x=x,y=y))
+            edits.extend([dict(operation='place_component', arguments=dict(name='GROUND',anchor='pin',pin='1',x=x,y=y),bind=name),
+                          dict(operation='connect_endpoints',arguments=dict(source=dict(ref=part['id'],pin=pin['pin']),
+                               target=dict(ref={'$ref':name+'.component.id'},pin='1')))])
+    return drops, edits if drops else []

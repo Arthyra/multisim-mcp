@@ -1,6 +1,8 @@
 from unittest import TestCase
 
-from multisim_unified_mcp.layout_workflow import apply_reviewed_layout, checked_layout_issues, layout_identity, register_layout_plan
+from multisim_unified_mcp.layout_workflow import (
+    apply_reviewed_layout, checked_layout_issues, layout_identity, preview_wire_replacements, register_layout_plan,
+)
 from multisim_unified_mcp.wiring import terminal_groups
 
 
@@ -53,6 +55,20 @@ class LayoutWorkflowTest(TestCase):
         self.assertEqual(self.host.edits,[self.operations + [{'operation':'repair_wire_geometry'}]])
         self.assertFalse(self.host.undone)
 
+    def test_previews_replacement_without_editing_the_active_sheet(self):
+        old, kept = {'id': 'old'}, {'id': 'kept'}
+        state = {'components': [], 'wires': [old, kept]}
+        projected, edits = preview_wire_replacements(state, ['old'])
+        self.assertEqual(state['wires'], [old, kept])
+        self.assertEqual(projected['wires'], [kept])
+        self.assertEqual(edits, [{'operation': 'delete_object', 'arguments': {'object_id': 'old'}}])
+
+    def test_rejects_stale_or_duplicate_replacement_ids(self):
+        state = {'components': [], 'wires': [{'id': 'old'}]}
+        for selectors, message in ((['missing'], 'current wire IDs'), (['old', 'old'], 'appear once')):
+            with self.subTest(selectors=selectors), self.assertRaisesRegex(ValueError, message):
+                preview_wire_replacements(state, selectors)
+
     def test_rejects_another_document_before_editing(self):
         self.host.path = 'other.ms14'
         with self.assertRaisesRegex(ValueError,'changed after preview'):
@@ -90,3 +106,13 @@ class LayoutWorkflowTest(TestCase):
         self.assertEqual(check(state), set())
         self.assertEqual({issue[0] for issue in check({**state, 'wires': [across, touch]})},
                          {'ambiguous_wire_touch'})
+
+    def test_reports_a_wire_crossing_a_standalone_note(self):
+        points = [{'x': 0, 'y': 9}, {'x': 36, 'y': 9}]
+        wire = {'id': 'new', 'points': points,
+                'source': {'id': 'a', **points[0]}, 'target': {'id': 'b', **points[-1]}}
+        state = {'components': [], 'wires': [wire],
+                 'texts': [{'id': 'note', 'bounds': {'left': 9, 'right': 27, 'top': 0, 'bottom': 18}}]}
+        issues = checked_layout_issues(state, lambda *_: {'issues': []},
+                                       lambda a, b, box: a['x'] < box['left'] < b['x'])
+        self.assertEqual(issues, {('wire_overlaps_text', 'new', 'note')})

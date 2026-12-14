@@ -112,6 +112,10 @@ class BackendIsolationTest(unittest.IsolatedAsyncioTestCase):
             sheet_plan = tools["native_plan_sheet_layout"].description
             self.assertIn("order inputs by destination pin", sheet_plan)
             self.assertIn("Count the routes between blocks", sheet_plan)
+            self.assertIn("replace_wire_ids for the obsolete wires", sheet_plan)
+            batch = tools["native_edit_batch"].description
+            self.assertIn("can automatically remove their orphaned junctions", batch)
+            self.assertIn("may retain old bends", batch)
             for name in ("native_plan_local_routing", "native_plan_local_placement", "native_compare_placements"):
                 with self.subTest(tool=name):
                     self.assertIn("name the defect", tools[name].description)
