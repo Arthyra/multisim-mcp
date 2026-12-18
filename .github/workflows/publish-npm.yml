@@ -1,0 +1,52 @@
+name: Publish DSH adapter to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-dsh-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Arthyra/multisim-mcp' && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: integrations/deepseek-harness
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - name: Check whether this adapter version is published
+        id: version
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          const { name, version } = JSON.parse(readFileSync('package.json', 'utf8'));
+          const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`);
+          if (response.status !== 200 && response.status !== 404) {
+            throw new Error(`npm registry returned HTTP ${response.status}`);
+          }
+          console.log(`${name}@${version}: ${response.ok ? 'already published' : 'unpublished'}`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `publish=${response.status === 404}\n`);
+          JS
+      - if: steps.version.outputs.publish == 'true'
+        run: npm ci --ignore-scripts
+      - if: steps.version.outputs.publish == 'true'
+        run: npm test
+      - if: steps.version.outputs.publish == 'true'
+        run: npm publish --access public --ignore-scripts

@@ -7,12 +7,11 @@
 ## 安装与连接
 
 1. 在包含本适配器的同一份仓库源码中，按 [QUICKSTART.md](https://github.com/Arthyra/multisim-mcp/blob/main/QUICKSTART.md) 运行 `install.ps1` 并确认网关诊断通过。记下安装目录，默认是仓库下的 `.install`。该目录应包含 `multisim.local.toml` 和 `gateway/Scripts/multisim-unified-mcp.exe`。
-2. 在 DSH Market 搜索 `multisim`，安装发布者为 `Arthyra` 的 [Multisim 插件](https://awesome-dsh-plugin.com/p/Arthyra/multisim-mcp--integrations-deepseek-harness/)。也可以从 [v0.8.1 Release](https://github.com/Arthyra/multisim-mcp/releases/tag/v0.8.1) 下载 `dsh-multisim-mcp-0.1.2.tgz`，或在仓库根目录运行下方的 `npm pack`。桌面端可在「插件 → 添加插件」中输入 `.tgz` 的绝对路径，Web 端可用下方的 `dsh plugin` 命令安装。
+2. 在 DSH Market 搜索 `multisim`，安装发布者为 `Arthyra` 的 [Multisim 插件](https://awesome-dsh-plugin.com/p/Arthyra/multisim-mcp--integrations-deepseek-harness/)。也可以通过 [npm](https://www.npmjs.com/package/dsh-multisim-mcp) 安装，桌面端在「插件 → 添加插件」输入 `dsh-multisim-mcp`，Web 端运行下方命令。也可从 [GitHub Release](https://github.com/Arthyra/multisim-mcp/releases) 下载适配器 `.tgz`，在添加插件时输入文件的绝对路径。
 3. 打开插件配置，将 `installDir` 设置为第 1 步的绝对路径。也可在 Web profile 的 `cordis.patch.yml` 中配置。保存后，用 `mcp__multisim__gateway_status` 检查 Native 和 COM 状态。
 
 ```powershell
-npm pack ./integrations/deepseek-harness --pack-destination $env:TEMP
-dsh plugin --profile web add (Join-Path $env:TEMP 'dsh-multisim-mcp-0.1.2.tgz')
+dsh plugin --profile web add dsh-multisim-mcp
 ```
 
 ```yaml
@@ -34,7 +33,7 @@ dsh plugin --profile web add (Join-Path $env:TEMP 'dsh-multisim-mcp-0.1.2.tgz')
 Connect DeepSeek Harness to a local Multisim MCP installation for schematic editing, layout, routing, and simulation. The host must run on Windows with Harness 0.2.2-rc.5 or later, below 0.3.0.
 
 1. From the same checkout that contains this adapter, run `install.ps1` as described in the main project's [QUICKSTART.md](https://github.com/Arthyra/multisim-mcp/blob/main/QUICKSTART.md#english) and check the gateway diagnosis. Note the install directory, which defaults to `.install` under the repository. It should contain `multisim.local.toml` and `gateway/Scripts/multisim-unified-mcp.exe`.
-2. Search for `multisim` in DSH Market and install the [Multisim plugin](https://awesome-dsh-plugin.com/p/Arthyra/multisim-mcp--integrations-deepseek-harness/) by `Arthyra`. You can also download `dsh-multisim-mcp-0.1.2.tgz` from the [v0.8.1 release](https://github.com/Arthyra/multisim-mcp/releases/tag/v0.8.1) or run `npm pack` from the repository root as shown above. In Harness Desktop, open **Plugins → Add plugin** and enter the absolute path of the `.tgz`. For Web, use the `dsh plugin` command above.
+2. Search for `multisim` in DSH Market and install the [Multisim plugin](https://awesome-dsh-plugin.com/p/Arthyra/multisim-mcp--integrations-deepseek-harness/) by `Arthyra`. You can also install it from [npm](https://www.npmjs.com/package/dsh-multisim-mcp) by entering `dsh-multisim-mcp` in **Plugins → Add plugin** in Harness Desktop or running the command above for Web. Alternatively, download the adapter `.tgz` from [GitHub Releases](https://github.com/Arthyra/multisim-mcp/releases) and enter its absolute path when adding the plugin.
 3. Set `installDir` to the absolute directory from step 1 in the plugin settings. For Web, you can also use the YAML above in the profile's `cordis.patch.yml`. Check the Native and COM backends with `mcp__multisim__gateway_status`.
 
 An empty `installDir` leaves Multisim disconnected. Disabling or uninstalling the plugin withdraws its tools. If you edited `cordis.patch.yml` by hand, remove that entry when uninstalling. The default tool-call timeout is ten minutes and can be changed with `toolCallTimeoutMs`.
