@@ -12,6 +12,8 @@
 
 ### 安装并连接
 
+推荐通过 npm 安装（需要 Node.js 20+）：运行 `npx -y multisim-mcp install` 和 `npx -y multisim-mcp --doctor`，然后使用 [README 中的 MCP 配置](README.md#安装)。默认安装位置为 `%LOCALAPPDATA%\multisim-mcp`，可通过环境变量 `MULTISIM_MCP_INSTALL_DIR` 指定或复用其他目录。更新运行 `npx -y multisim-mcp@latest update`，自定义解释器和 Multisim 路径可沿用下述安装器选项。
+
 在仓库目录打开 PowerShell，执行[安装命令](#install-and-diagnose)。安装器默认使用 `python`，也会尝试从 `py` 找到 64 位 Python 3.13。它用 `py -3.12-32` 查找 32 位解释器。可用 `-Python64` 和 `-Python32` 指定相应的 `python.exe`，用 `-MultisimPath` 指定含有 `multisim.exe` 的目录。
 
 默认在 `.install` 下建立三个隔离环境。把生成的 `multisim.client.toml` 配置段复制到 MCP 客户端。其他 stdio 客户端也可使用其中的命令和参数。可用 `-InstallDir` 改安装位置。重跑会复用位数和版本符合要求的环境，更新锁定依赖与网关，保留已存在的 `multisim.local.toml`。
@@ -114,6 +116,8 @@
 - Internet access to install the pinned [Native 0.5.2](https://github.com/y-wi/multisim-native-mcp/releases/tag/v0.5.2), [COM 1.3.1](https://pypi.org/project/multisim-mcp/1.3.1/), and runtime dependencies.
 
 ### Install and connect
+
+To install through npm (Node.js 20+ required), run `npx -y multisim-mcp install` and `npx -y multisim-mcp --doctor`, then use the [MCP configuration in the README](README.en.md#installation). The default installation directory is `%LOCALAPPDATA%\multisim-mcp`; set `MULTISIM_MCP_INSTALL_DIR` to choose or reuse another directory. Upgrade with `npx -y multisim-mcp@latest update`. The installer options below also apply to custom interpreters and Multisim paths.
 
 Open PowerShell in the repository and run the [install command](#install-and-diagnose). The installer tries `python` and can fall back to the launcher for 64-bit Python 3.13. It uses `py -3.12-32` to find 32-bit Python. Supply explicit executables using `-Python64` and `-Python32`. Use `-MultisimPath` for a custom directory containing `multisim.exe`.
 

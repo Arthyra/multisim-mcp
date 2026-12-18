@@ -1,0 +1,24 @@
+{
+  "name": "multisim-mcp",
+  "version": "0.9.0",
+  "description": "Local MCP gateway installer and launcher for NI Multisim on Windows",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "multisim-mcp": "npm/cli.js" },
+  "files": [
+    "npm/cli.js",
+    "install.ps1",
+    "pyproject.toml",
+    "requirements/*.txt",
+    "src/multisim_unified_mcp/*.py",
+    "src/multisim_unified_mcp/*.js",
+    "THIRD_PARTY_NOTICES.md",
+    "README.en.md",
+    "QUICKSTART.md",
+    "AGENTS.md"
+  ],
+  "engines": { "node": ">=20" },
+  "repository": { "type": "git", "url": "git+https://github.com/Arthyra/multisim-mcp.git" },
+  "keywords": ["mcp", "multisim", "circuit", "simulation"],
+  "scripts": { "test": "node --test npm/cli.test.js" }
+}

@@ -35,6 +35,9 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Run npm gateway launcher tests
+        run: npm test
+
       - name: Run DeepSeek Harness adapter tests
         working-directory: integrations/deepseek-harness
         run: |

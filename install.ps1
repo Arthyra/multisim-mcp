@@ -12,6 +12,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 function Resolve-Python {
     param([string]$Command, [string]$Check)
+    $ErrorActionPreference = 'SilentlyContinue'
     if (-not $Command) { return }
     $candidate = Get-Command $Command -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
@@ -20,6 +21,13 @@ function Resolve-Python {
     if ($LASTEXITCODE -eq 0 -and $path) {
         return $path
     }
+}
+
+function Find-RegisteredPython {
+    param([string]$Version)
+    $ErrorActionPreference = 'SilentlyContinue'
+    $path = & $launcher.Source $Version -I -c 'import sys; print(sys.executable)' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $path) { return $path }
 }
 
 $MultisimPath = [IO.Path]::GetFullPath($MultisimPath)
@@ -32,17 +40,16 @@ if ($build -ne '14.3.1500.0') {
     throw "Detected Multisim build $build. This installer supports the tested build 14.3.1500.0."
 }
 
-$check64 = 'struct.calcsize("P") == 8 and sys.version_info >= (3, 11)'
-$check32 = 'struct.calcsize("P") == 4 and sys.version_info[:2] == (3, 12) and sys.implementation.name == "cpython"'
+$check64 = "struct.calcsize('P') == 8 and sys.version_info >= (3, 11)"
+$check32 = "struct.calcsize('P') == 4 and sys.version_info[:2] == (3, 12) and sys.implementation.name == 'cpython'"
 $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $Python32 -and $launcher) {
-    $Python32 = & $launcher.Source -3.12-32 -I -c 'import sys; print(sys.executable)' 2>$null
-    if ($LASTEXITCODE -ne 0) { $Python32 = $null }
+    $Python32 = Find-RegisteredPython '-3.12-32'
 }
 $gatewayInterpreter = Resolve-Python $Python64 $check64
 if (-not $gatewayInterpreter -and -not $PSBoundParameters.ContainsKey('Python64') -and $launcher) {
-    $registered = & $launcher.Source -3.13-64 -I -c 'import sys; print(sys.executable)' 2>$null
-    if ($LASTEXITCODE -eq 0) { $gatewayInterpreter = Resolve-Python $registered $check64 }
+    $registered = Find-RegisteredPython '-3.13-64'
+    $gatewayInterpreter = Resolve-Python $registered $check64
 }
 $backendInterpreter = Resolve-Python $Python32 $check32
 if (-not $gatewayInterpreter) {

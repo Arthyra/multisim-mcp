@@ -6,6 +6,23 @@
 
 [打开快速开始](QUICKSTART.md#简体中文)
 
+## 安装
+
+在已安装并激活 Multisim 14.3 Patch 3、64 位 Python 3.11+、32 位 CPython 3.12 和 Node.js 20+ 的 Windows 上运行：
+
+```powershell
+npx -y multisim-mcp install
+npx -y multisim-mcp --doctor
+```
+
+在 MCP 客户端添加以下 stdio 配置（Windows）：
+
+```json
+{"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","npx","-y","multisim-mcp"]}}}
+```
+
+网关默认安装到 `%LOCALAPPDATA%\multisim-mcp`。更新运行 `npx -y multisim-mcp@latest update`，重连客户端。也可使用安装器生成的 `multisim.client.toml`。自定义解释器或 Multisim 目录可通过 `-Python64`、`-Python32`、`-MultisimPath` 指定。DeepSeek Harness 用户可另外安装 [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp)，将 `installDir` 设置为网关目录。
+
 ## v0.9.0 更新
 
 - 新建图纸和打开工作副本时，默认显示符号管脚名称和印迹管脚名称。用 `show_pins=false` 沿用原设置。Multisim 全局偏好保持不变。
@@ -36,7 +53,7 @@
 
 ## 文档与上游
 
-在 PowerShell 中运行 `./install.ps1`，再将生成的 stdio 配置添加到 MCP 客户端。[QUICKSTART.md](QUICKSTART.md#简体中文)包含安装条件、诊断和验证步骤。[AGENTS.md](AGENTS.md)说明如何检查电路和保护原工程。
+也可从源码在 PowerShell 中运行 `./install.ps1`，再将生成的 stdio 配置添加到 MCP 客户端。[QUICKSTART.md](QUICKSTART.md#简体中文)包含安装条件、诊断和验证步骤。[AGENTS.md](AGENTS.md)说明如何检查电路和保护原工程。
 
 DeepSeek Harness 可通过仓库内的适配插件连接本机网关。安装和设置见 [Harness 适配插件](integrations/deepseek-harness/README.md)。
 

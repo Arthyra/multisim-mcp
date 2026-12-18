@@ -6,6 +6,23 @@ An unofficial local MCP integration for NI Multisim, focused on helping AI assis
 
 [Open the quick-start guide](QUICKSTART.md#english)
 
+## Installation
+
+On Windows with activated Multisim 14.3 Patch 3, 64-bit Python 3.11+, 32-bit CPython 3.12, and Node.js 20+, run:
+
+```powershell
+npx -y multisim-mcp install
+npx -y multisim-mcp --doctor
+```
+
+Add this stdio configuration to your MCP client (Windows):
+
+```json
+{"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","npx","-y","multisim-mcp"]}}}
+```
+
+The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Run `npx -y multisim-mcp@latest update` and reconnect the client to upgrade. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
+
 ## What's new in v0.9.0
 
 - New sheets and working copies show symbol pin names and footprint pin numbers by default. Set `show_pins=false` to keep the original settings. Global Multisim preferences stay unchanged.
@@ -36,7 +53,7 @@ Reconnect the MCP client after upgrading. Custom Speaker panels still require ma
 
 ## Documentation and upstream projects
 
-Run `./install.ps1` in PowerShell, then add the generated stdio configuration to your MCP client. [QUICKSTART.md](QUICKSTART.md#english) covers requirements, diagnostics, and verification. [AGENTS.md](AGENTS.md) covers circuit checks and protecting the original design.
+You can also run `./install.ps1` from source in PowerShell, then add the generated stdio configuration to your MCP client. [QUICKSTART.md](QUICKSTART.md#english) covers requirements, diagnostics, and verification. [AGENTS.md](AGENTS.md) covers circuit checks and protecting the original design.
 
 DeepSeek Harness can connect to the local gateway through the adapter in this repository. See the [Harness adapter setup](integrations/deepseek-harness/README.md#english).
 

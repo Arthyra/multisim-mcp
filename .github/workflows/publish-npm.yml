@@ -1,4 +1,4 @@
-name: Publish DSH adapter to npm
+name: Publish npm packages
 
 on:
   release:
@@ -9,19 +9,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-dsh-npm
+  group: publish-multisim-npm
   cancel-in-progress: false
 
 jobs:
   publish:
     if: github.repository == 'Arthyra/multisim-mcp' && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: ['.', integrations/deepseek-harness]
     permissions:
       contents: read
       id-token: write
     defaults:
       run:
-        working-directory: integrations/deepseek-harness
+        working-directory: ${{ matrix.directory }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,7 +34,13 @@ jobs:
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
-      - name: Check whether this adapter version is published
+      - name: Use gateway release version
+        if: matrix.directory == '.'
+        shell: bash
+        run: |
+          version=$(node --input-type=module -e "import {readFileSync} from 'node:fs'; console.log(readFileSync('pyproject.toml','utf8').match(/^version = \"([^\"]+)\"/m)[1])")
+          npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
+      - name: Check whether this package version is published
         id: version
         shell: bash
         run: |
