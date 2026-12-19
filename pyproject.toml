@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multisim-unified-mcp"
-version = "0.10.0rc1"
+version = "1.0.0"
 description = "One MCP endpoint for native editing and COM automation in NI Multisim"
 readme = "README.md"
 requires-python = ">=3.11"

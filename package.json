@@ -1,6 +1,6 @@
 {
   "name": "multisim-mcp",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "description": "Local MCP gateway installer and launcher for NI Multisim on Windows",
   "license": "MIT",
   "type": "module",

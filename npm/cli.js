@@ -37,7 +37,7 @@ export function invocation(args, env = process.env, platform = process.platform)
   const executable = join(directory, 'gateway', 'Scripts', 'multisim-unified-mcp.exe');
   const config = join(directory, 'multisim.local.toml');
   if (!existsSync(executable) || !existsSync(config)) {
-    throw new Error(`Gateway not installed at ${directory}. Run npx -y multisim-mcp install first.`);
+    throw new Error(`Gateway not installed at ${directory}. Run multisim-mcp install first.`);
   }
   return { executable, args: ['--config', config, ...args] };
 }

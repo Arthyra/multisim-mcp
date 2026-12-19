@@ -11,26 +11,29 @@ An unofficial local MCP integration for NI Multisim, focused on helping AI assis
 On Windows with activated Multisim 14.3 Patch 3, 64-bit Python 3.11+, 32-bit CPython 3.12, and Node.js 20+, run:
 
 ```powershell
-npx -y multisim-mcp install
-npx -y multisim-mcp --doctor
+npm install --global https://github.com/Arthyra/multisim-mcp/releases/download/v1.0.0/multisim-mcp-1.0.0.tgz
+multisim-mcp.cmd install
+multisim-mcp.cmd --doctor
 ```
 
 Add this stdio configuration to your MCP client (Windows):
 
 ```json
-{"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","npx","-y","multisim-mcp"]}}}
+{"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","multisim-mcp.cmd"]}}}
 ```
 
-The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Run `npx -y multisim-mcp@latest update` and reconnect the client to upgrade. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
+The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Install the new release archive, run `multisim-mcp.cmd update` and reconnect the client to upgrade. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
 
-## Local release candidate v0.10.0rc1
+## What's new in v1.0.0
+
+- Adaptive layout planning budgets search time by circuit complexity, considers shared trunks, feedback and pin clearance, and checks terminal groups after applying a plan.
 
 - Build a blank managed sheet from parts and nets with `native_build_circuit`. The gateway packs 74LS00N gates, assigns switch keys and checks connectivity. Use `auto_layout=false` to preserve manual placement on first save.
 - Watch internal pins with `native_verify_sequence` on a stopped managed copy. The gateway restores the original diagram after sampling. Refresh handles afterwards.
 - Measure a transient oscillator waveform with `native_measure_oscillation`. Use a pin with a verifiable netlist mapping or an explicit voltage vector.
 - Place XLV and XSC instruments on managed copies. Recover work from stage checkpoints. Instrument placement alone does not confirm playback.
 
-## What's new in v0.9.0
+### What's new in v0.9.0
 
 - New sheets and working copies show symbol pin names and footprint pin numbers by default. Set `show_pins=false` to keep the original settings. Global Multisim preferences stay unchanged.
 - Place gates A through D in one 74LS00N package, check physical pin numbers and preview local analog ground connections.
