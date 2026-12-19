@@ -114,6 +114,29 @@ class WorkingOutputTest(TestCase):
             self.assertFalse(path.exists())
             self.assertTrue(final.exists())
 
+    def test_save_restores_only_same_comparison_document(self):
+        with TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve() / 'working.ms14'
+            saved = scratch.with_name('out.ms14')
+            project = dict(id='same',selected=True,path=str(scratch))
+            host = Mock(isolated=True, working=scratch)
+            def call(method,args=None):
+                if method == 'projects':
+                    return dict(projects=[project.copy()])
+                if method == 'inspect':
+                    return dict(projectPath=project['path'])
+                self.assertEqual(method,'setProjectPath')
+                project.update(path=args['path'])
+                return True
+            host.call.side_effect = call
+            host.save_copy.side_effect = lambda *a: project.update(path=str(saved))
+            native_worker.save_comparison(host,str(saved),False,False,True)
+            self.assertEqual(project['path'],str(scratch))
+            host.save_copy.side_effect = lambda *a: project.update(path=str(saved),id='another')
+            with self.assertRaisesRegex(RuntimeError,'selection changed'):
+                native_worker.save_comparison(host,str(saved),False,False,True)
+            self.assertEqual(project['path'],str(saved))
+
     def test_explicit_output_keeps_existing_path_and_ownership(self):
         open_document = Mock(return_value={"working_path": "output.ms14"})
         managed = set()

@@ -28,6 +28,8 @@ TOOLS = {
         "native_runtime_status",
         "native_open_circuit",
         "native_create_circuit",
+        "native_build_circuit",
+        "native_place_instrument",
         "native_attach",
         "native_list_projects",
         "native_get_circuit_state",
@@ -87,6 +89,7 @@ TOOLS = {
         "native_distribute_ground",
         "native_capture_digital_trace",
         "native_measure_signal",
+        "native_measure_oscillation",
         "native_waveform_audio",
         "native_pin_table",
         "native_pin_display",
@@ -123,71 +126,10 @@ WORKFLOW_TOOLS = {
     VERIFY_LOGIC_TOOL.name: {"com": ("open_circuit",)},
 }
 
-PLACEMENT_GUIDANCE = (
-    "For a new drawing, plan placement from the actual pin connections before routing. Group parts by signal flow, "
-    "order inputs by destination pin, align repeated branches, and leave room for shared trunks and labels. "
-    "Count the routes between blocks before choosing their spacing. Place feedback and control near the parts "
-    "they serve and reserve a separate path for return wiring when it would cross the main signal flow. "
-    "Align single-pin switches and indicators with the pins or junctions they serve. Leave at least two "
-    "grid steps between long parallel tracks where space permits. For placed but unwired parts, use "
-    "native_plan_sheet_layout with planned_nets and wire_planned_nets=true to preview placement and routing together."
-)
-REWIRE_GUIDANCE = (
-    "When changing the logic of an existing block, record its intended pin groups, including feedback and supplies. "
-    "Keep neighboring parts fixed and preview placement and the new routes together with native_plan_sheet_layout. "
-    "Pass replace_wire_ids for the obsolete wires and planned_nets with wire_planned_nets=true for the new connections. "
-    "Review the existing layout findings and any new issues before applying. If there is no acceptable plan, "
-    "revise the placement or draft explicit routes "
-    "before editing the working copy."
-)
-BATCH_GUIDANCE = (
-    "To share a 74LS00N package, place gate A first, then pass package_ref (e.g. U1) and gate_index "
-    "2, 3 or 4 to place_component without a new reference. Check native_pin_table. "
-    "Component moves preserve electrical connections and may retain old bends. When rerouting, include explicit "
-    "route_wire points at the moved pin coordinates. Deleting wires can automatically remove their orphaned junctions. "
-    "Delete the obsolete wires first and refresh the native state before attempting to remove any leftover junction."
-)
-ROUTING_GUIDANCE = (
-    "For an existing drawing, view the full schematic first and name the defect a change should fix. "
-    "Straighten an isolated detour in place. "
-    "When several wires detour around the same part, compare fixed placement with a small component move "
-    "and rerouting in the same region at the same scale. Prefer a clear single crossing to a long detour. "
-    "When a corridor is too narrow, spread the parts or use more of the sheet before tightening the wire spacing. "
-    "Use one native trunk per shared run with a junction at each visible tap. Keep different nets off the same segment. "
-    "Examine tradeoffs in crossings, spacing, bends and labels. A shorter route can still make the drawing harder to read. "
-    "Choose the smallest change that fixes the defect without introducing ambiguous connections. Keep the baseline "
-    "when no candidate improves the drawing."
-)
-DELIVERY_GUIDANCE = (
-    "Use one task-scoped temporary working copy for drafts, comparisons, and retries. Omit output_path "
-    "when creating or opening a temporary working copy to use the system temp directory. "
-    "Preview in memory. Export trial images only when needed, "
-    "into the same temporary directory. Save one clearly named final "
-    "project per requested circuit or method. Keep that filename on later revisions. Put only requested "
-    "deliverables in the delivery directory. Close the scratch tab and remove task-owned temporary files "
-    "after delivery. Preserve originals and list the exact final files in the response. "
-    "If the saved file is current but the user still sees an older drawing, ask them to close that tab "
-    "and reopen the final file from disk. If the view remains stale, ask them to save their other work "
-    "and restart Multisim before reopening the file."
-)
-LAYOUT_REVIEW_GUIDANCE = (
-    "For layout work, call native_export_image without output_path to view the complete drawing before "
-    "choosing what to move or reroute. Before delivery, review the complete drawing at normal scale once. "
-    "Follow inputs through the logic to outputs, then review supply and feedback. Look for unnecessary bends, "
-    "tight tracks, wires against symbols or labels, loose stubs, and junction dots away from visible branches. "
-    "Use layout findings to focus the visual review. Crop a region when detail is needed. "
-    "If the model cannot view images, use the client's image viewer when available or report that visual review is pending."
-)
+COPY_GUIDANCE = "Reuse one task-scoped temporary working copy. Omit output_path for managed storage. Keep the same MCP session through save and close."
 VERIFICATION_GUIDANCE = (
-    "For layout-only iterations, inspect the drawing and check affected pin-to-net assignments using "
-    "component references and pin names. Distinguish the intended pin grouping, visible junctions and the native "
-    "electrical nets. If a junction looks wrong, inspect its incident wires and their nets before reconnecting anything. "
-    "When testing changed behavior, choose inputs that distinguish the intended circuit from the suspected fault. "
-    "When comparing simulation results, use the same stimuli, "
-    "analysis settings and measurement points. Report missing evidence as unverified. "
-    "Reuse prior simulation results when component parameters and pin-to-net assignments match the "
-    "verified circuit. For a new circuit, an electrical change, or a request to retest, run the relevant "
-    "simulation once from the final saved file."
+    "Reuse prior simulation results only for unchanged parameters and pin nets. "
+    "For new or changed circuits or requested retests, simulate the saved deliverable."
 )
 
 
@@ -232,41 +174,40 @@ async def serve(backends: dict[str, Backend]) -> None:
             for public, (backend, upstream) in routes.items()
             if upstream in backend.tools and backend.session is not None
         }
+        # Legacy requests still reach the worker. Do not offer competing modes to new clients.
+        planner = tools.get("native_plan_sheet_layout")
+        if planner and "properties" in planner.input_schema:
+            schema = planner.input_schema
+            properties = {k: v for k, v in schema["properties"].items() if k != "mode"}
+            tools[planner.name] = planner.model_copy(update={"input_schema": {**schema, "properties": properties}})
         # Clients that use only tools/list also receive the workflow guidance.
         tool_guidance = {
-            "native_create_circuit": DELIVERY_GUIDANCE,
-            "native_open_copy": DELIVERY_GUIDANCE,
-            "native_save_copy": DELIVERY_GUIDANCE,
-            "native_save_source": DELIVERY_GUIDANCE,
-            "native_export_image": DELIVERY_GUIDANCE,
-            "native_apply_layout_plan": f"{DELIVERY_GUIDANCE} {LAYOUT_REVIEW_GUIDANCE} {VERIFICATION_GUIDANCE}",
-            "native_edit_batch": f"{REWIRE_GUIDANCE} {BATCH_GUIDANCE}",
-            "native_plan_sheet_layout": f"{PLACEMENT_GUIDANCE} {REWIRE_GUIDANCE}",
-            "native_plan_local_routing": (
-                f"{ROUTING_GUIDANCE} Use include_neighbors=true when a nearby wire limits the route, "
-                "and preview before applying a change."
+            "native_create_circuit": COPY_GUIDANCE + " Next use native_build_circuit for parts + nets or native_place_instrument for XLV/XSC.",
+            "native_open_copy": COPY_GUIDANCE,
+            "native_save_copy": "New managed sheets auto-layout once on save unless already applied. Set auto_layout=false to preserve placement. Verify the copy before discarding.",
+            "native_save_source": "Confirm the active document and in-place authorization first.",
+            "native_export_image": "Omit output_path for inline review. Compare the same region at the same scale.",
+            "native_apply_layout_plan": "Use the same working copy. Follow next_action after verification. This does not save.",
+            "native_edit_batch": (
+                "Check native_pin_table. Full 74LS74N and 74LS00N symbols already contain all units. "
+                "Only for split 74LS00N use package_ref + gate_index 2..4 after A, no new ref. "
+                "Route from updated pins. Refresh after wire deletion before deleting orphan junctions."
             ),
-            "native_plan_local_placement": (
-                f"{ROUTING_GUIDANCE} Keep accepted parts fixed. Supply an explicit alignment candidate if the automatic "
-                "options miss a simple improvement you can see in the schematic."
-            ),
-            "native_compare_placements": ROUTING_GUIDANCE,
-            "native_preview_ordered_wiring": (
-                "Compare source order with destination pin order before routing. If the order differs, move or reorder "
-                "the sources when allowed, then route the group with consistent spacing."
-            ),
-            "native_simplify_branches": (
-                "Trace the source and taps on one native net. Preview a shared trunk when several branches duplicate "
-                "the same run, and use a junction where each tap leaves the trunk."
-            ),
-            "native_distribute_ground": "Preview only for a long analog ground rail. Leave short connections alone.",
+            "native_plan_sheet_layout": "Start here for whole sheets. Review plan_id and geometry before applying. preview_image=true adds a projected sketch. Follow next_action. Use fixed_refs to lock parts.",
+            "native_plan_local_routing": "For isolated detours only. Start with native_plan_sheet_layout for multiple regions. Use include_neighbors=true for nearby constraints.",
+            "native_plan_local_placement": "Only after native_plan_sheet_layout, use crowded_crossing_region wire_ids for one remaining cluster. Lock accepted parts.",
+            "native_compare_placements": "Compare against the baseline at the same scale. Prefer clear leads over shorter wires.",
+            "native_preview_ordered_wiring": "Match source order with destination pin order.",
+            "native_simplify_branches": "Use a shared trunk with a native junction at each tap.",
+            "native_distribute_ground": "Use only for long analog ground runs.",
             "com_probe_sweep": (
                 "Use a separate idle COM session with a saved single-sheet design and no existing probes. "
                 "Pick an interior wire point away from junctions. Returns period, frequency and duty cycle. "
                 "Choose duration for multiple cycles after start_s. Never disconnect another session to run this."
             ),
-            "native_check_netlist": VERIFICATION_GUIDANCE,
-            "native_check_layout": LAYOUT_REVIEW_GUIDANCE,
+            "native_run_analysis": "For a self-starting oscillator use native_measure_oscillation. If DC startup fails, check supply polarity and DC paths before trying transient with use_initial_conditions=true.",
+            "native_check_netlist": "Compare ref and pin groups, including hidden supplies. Inspect ambiguous junctions separately.",
+            "native_check_layout": "Use review_image=true. Follow next_tool for sheet-wide issues before individual suggestions.",
         }
         for name, guidance in tool_guidance.items():
             if name in tools:
@@ -343,21 +284,13 @@ async def serve(backends: dict[str, Backend]) -> None:
             version=version("multisim-unified-mcp"),
             instructions=(
                 "Follow the requested circuit, textbook method and part models. "
-                f"{DELIVERY_GUIDANCE} "
-                "Close disposable tabs with native_close_copy and their exact discard_copy_path. "
-                "Use Native for editing and supported simulations. "
-                "Verify electrical connectivity with native nets or a netlist and inspect layout separately. "
-                f"{PLACEMENT_GUIDANCE} {REWIRE_GUIDANCE} {ROUTING_GUIDANCE} "
-                "Use native junctions at visible branches. Use native_plan_local_routing for fixed positions "
-                "and native_plan_local_placement for small moves. Pass crowded_crossing_region wire_ids from "
-                "native_check_layout to native_plan_local_placement to infer nearby movable parts. "
-                "Apply reviewed plans with native_apply_layout_plan on the same working copy. "
-                f"{LAYOUT_REVIEW_GUIDANCE} "
-                f"{VERIFICATION_GUIDANCE} Use native_verify_f5_cases to compare real indicators with the expected truth table. "
-                "Inspect native_check_layout quality, supply detours and page bounds before delivery. "
-                "For startup-sensitive logic use native_compare_startup for a reset comparison or native_verify_sequence for one trace. "
-                "Use native_run_analysis, native_measure_signal or native_run_parameter_sweep for quantitative checks. "
-                "Do not equate waveform audio with XLV1 playback. "
+                f"{COPY_GUIDANCE} Preserve originals. Save only requested outputs before closing drafts "
+                "with native_close_copy and the exact discard_copy_path. "
+                "Use Native for editing and supported simulations. Skip polishing for function-only requests. "
+                "For layout, inspect the full drawing, lock requested parts and start with native_plan_sheet_layout({}) before local repairs. "
+                "Review each plan before native_apply_layout_plan. Follow next_action without repeating unchanged searches. "
+                "Check native nets separately from the drawing. Report missing evidence as unverified. "
+                f"{VERIFICATION_GUIDANCE} Do not equate waveform audio with XLV1 playback. "
                 "Use handoff_to_com when COM is required or for a cross-check. It stops, saves and releases "
                 "the active file and opens it in COM. Disconnect COM before returning to Native editing."
             ),

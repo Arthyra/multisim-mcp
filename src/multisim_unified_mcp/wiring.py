@@ -462,6 +462,7 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
     if missing:
         raise ValueError(f'Unknown wire IDs: {", ".join(sorted(missing))}')
     selected = [ident for ident in by_id if ident in wire_ids]
+    flexible = side_entry_parts(state['components'])
     positions = {ident: index for index, ident in enumerate(selected)}
     paths = {ident: tuple(normalized([(p['x'],p['y']) for p in w['points']])) for ident,w in by_id.items()}
     fixed = [ident for ident in by_id if ident not in wire_ids]
@@ -532,8 +533,9 @@ def plan_local_routing(state, intersects, wire_ids, extra_routes=None, search=Tr
                     continue
                 if any(not (page['left'] <= x <= page['right'] and page['top'] <= y <= page['bottom']) for x,y in path):
                     continue
-                if (exits[0] != (0,0) and direction(*path[:2]) != exits[0] or
-                        exits[1] != (0,0) and direction(path[-1],path[-2]) != exits[1]):
+                if any(out != (0,0) and not valid_approach(wire[k], bodies[wire[k]['component_id']],
+                        out, direction(path[i],path[j]), flexible)
+                       for k,i,j,out in (('source',0,1,exits[0]),('target',-1,-2,exits[1]))):
                     continue
                 if preserve_pin_clearance and len(path) > 2 and any(
                     outward != (0, 0) and score((path[end], path[next_point]))[1] < 18
@@ -611,6 +613,24 @@ def translated(box, dx, dy):
 PLACEMENT_METRICS = ('wrong_pin_approaches', 'distinct_overlap', 'body_clearance_contacts',
                      'tight_pin_turns', 'point_contacts', 'label_contacts', 'repeated_crossings',
                      'parallel_crowding', 'bends', 'length')
+
+
+def side_entry_parts(parts):
+    """Stock probes and sources already draw a lead between the body and terminal."""
+    return {p['id'] for p in parts if len(p.get('pins', ())) <= 2 and (
+        p.get('power_symbol') or (p.get('layout_family') or (p.get('library') or {}).get('family'))
+        in {'PROBE', 'POWER_SOURCES', 'SIGNAL_VOLTAGE_SOURCES', 'SIGNAL_CURRENT_SOURCES'})}
+
+
+def valid_approach(end, body, outward, actual, flexible):
+    if actual == outward:
+        return True
+    if end.get('component_id') not in flexible or actual not in ((1,0),(-1,0),(0,1),(0,-1)):
+        return False
+    dx,dy = outward
+    clearance = max(body['left']-end['x'], end['x']-body['right'],
+                    body['top']-end['y'], end['y']-body['bottom'])
+    return clearance >= 9 and dx*actual[0] + dy*actual[1] == 0
 
 
 def pin_exit(end, body):
@@ -751,13 +771,14 @@ def module_placement_proposals(state, refs):
     return proposals, summaries
 
 
-def compare_placements(state, proposals, intersects, orthogonal_path, module_refs=None, check_layout=None):
+def compare_placements(state, proposals, intersects, orthogonal_path, module_refs=None, check_layout=None, *, budget=None, fraction=1):
     """Rank explicit translations using estimated routes and unchanged native connector IDs."""
     page = state['page']['bounds']
     wires = state['wires']
     parts = state['components']
     networks = wire_networks(wires)
     original = {w['id']: normalized([(p['x'], p['y']) for p in w['points']]) for w in wires}
+    flexible = side_entry_parts(parts)
     original_bodies = {part['id']: part['body_bounds'] for part in parts}
     notes = [note['bounds'] for note in state.get('texts', ()) if note.get('bounds')]
     by_ref = defaultdict(list)
@@ -788,7 +809,8 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
                 pid = wire[key].get('component_id')
                 if pid in bodies:
                     outward = pin_exit(wire[key], bodies[pid])
-                    wrong += outward is not None and direction(path[index], path[neighbor]) != outward
+                    wrong += outward is not None and not valid_approach(
+                        wire[key], bodies[pid], outward, direction(path[index], path[neighbor]), flexible)
                     tight += outward is not None and len(path) > 2 and score((path[index], path[neighbor]))[1] < 18
         near = body_clearance_contacts(wire, path, bodies, keepout, intersects, leads)
         crowding = sum(parallel_crowding(path, other_path) for w, other_path in others if w['id'] in different)
@@ -811,7 +833,34 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
     baseline = metrics(initial, labels({}), original_bodies, initial_leads)
     module_baseline = metrics(initial, labels({}), original_bodies, initial_leads, focus) if focus else None
     results = []
+    adaptive = budget
+    best, stale = None, 0
     for proposal in proposals:
+        if adaptive and results:
+            # A plateau ends only this placement pass. Alternate routing orders and
+            # congestion windows still get a chance, especially for incomplete drafts.
+            last = results[-1].get('metrics')
+            if last and all(last[key] <= baseline[key] for key in (*PLACEMENT_METRICS[:3], 'label_contacts')):
+                key = tuple(last[k] for k in PLACEMENT_METRICS)
+                if best is None or key < best:
+                    best, stale = key, 0
+                else:
+                    stale += 1
+                if stale >= 10:
+                    budget.plateaus += 1
+                    break
+        if budget:
+            if budget.trials and budget.expired(fraction):
+                break
+            budget.trials += 1
+        if transforms := proposal.get('transforms'):
+            from .layout_search import orient
+            trial = dict(proposal)
+            trial['turned'] = trial.pop('transforms')
+            oriented = orient(state, transforms)
+            item, = compare_placements(oriented, [trial], intersects, orthogonal_path)['candidates']
+            results.append({**item, 'transforms': transforms})
+            continue
         moves = {}
         junction_moves = {}
         for ref, delta in proposal['moves'].items():
@@ -830,9 +879,10 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
             result['junction_moves'] = junction_moves
         results.append(result)
         bodies = [(part, translated(part['body_bounds'], *moves.get(part['id'], (0, 0)))) for part in parts]
-        blocked = [p['ref'] for p, body in bodies if p['id'] in moves and not inside(body, page)]
+        changed_parts = moves.keys() | {p['id'] for p in parts if p['ref'] in proposal.get('turned', ())}
+        blocked = [p['ref'] for p, body in bodies if p['id'] in changed_parts and not inside(body, page)]
         blocked.extend(f"{a['ref']} / {b['ref']}" for (a, first), (b, second) in combinations(bodies, 2)
-                       if (a['id'] in moves or b['id'] in moves) and overlaps(first, second))
+                       if (a['id'] in changed_parts or b['id'] in changed_parts) and overlaps(first, second))
         shifted_junctions = {key: (x + dx, y + dy) for key, (x, y) in junctions.items()
                              for dx, dy in [junction_moves.get(key, (0, 0))]}
         occupied = {(pin['x'] + dx, pin['y'] + dy) for part in parts for pin in part.get('pins', ())
@@ -884,6 +934,14 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
         if lane_wires:
             # Lay out the lane spines, then their tap branches, before incidental routes.
             affected.sort(key=lambda wire: (wire['id'] not in lane_wires, wire['id'] in tracks))
+        if proposal.get('priority_routing'):
+            from .layout_search import reserved_tracks, routing_order
+            affected = routing_order(affected)
+            if not tracks and not moves and not junction_moves:
+                tracks = reserved_tracks(affected)
+        quick = proposal.get('quick')
+        if adaptive and fraction < .7 and (proposal.get('moves') or len(affected) > 12):
+            quick = True
         for wire in affected:
             wid = wire['id']
             old = original[wid]
@@ -924,10 +982,14 @@ def compare_placements(state, proposals, intersects, orthogonal_path, module_ref
             if track is not None:
                 # A joint and its tap share a reserved vertical track when the geometry permits it.
                 trials.append(normalized([start, first, (track, first[1]), (track, last[1]), last, end]))
-            trials = dict.fromkeys(tuple(path) for path in chain(trials, *(shifted_segments(path) for path in trials)))
+            if not quick:
+                trials = chain(trials, *(shifted_segments(path) for path in trials))
+            trials = dict.fromkeys(tuple(path) for path in trials)
             feasible = []
             for path in trials:
-                if len(path) < 2 or any(not (page['left'] <= x <= page['right'] and page['top'] <= y <= page['bottom'])
+                if len(path) < 2 or path[0] != start or path[-1] != end:
+                    continue
+                if any(not (page['left'] <= x <= page['right'] and page['top'] <= y <= page['bottom'])
                                         for x, y in path):
                     continue
                 if any(a[0] != b[0] and a[1] != b[1] for a, b in pairwise(path)):

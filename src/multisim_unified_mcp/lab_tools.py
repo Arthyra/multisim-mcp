@@ -15,6 +15,23 @@ ALIASES = {'逻辑开关': 'INTERACTIVE_DIGITAL_CONSTANT', '逻辑探针': 'PROB
            '定时器': 'NE555', '电阻': 'RESISTOR', '电容': 'CAPACITOR', '接地': 'GROUND'}
 
 
+def library_feedback(result):
+    query = result['query'].strip().upper()
+    if not result['results'] and query in ('XLV','XLV1','SPEAKER','LOUDSPEAKER','SPKR'):
+        return {**result, 'instrument_hint': (
+            'Library search cannot place the virtual XLV Speaker. '
+            'Use native_place_instrument(kind=XLV, x=..., y=...) on a managed working copy. '
+            'A fixed-tone buzzer cannot reproduce the input waveform. '
+            'Verify the timer output separately and report playback as unverified if XLV is unavailable.')}
+    if query.startswith('PROBE_DIG'):
+        return {**result,'verification_hint':'Use PROBE_DIG_RED/GREEN/BLUE/ORANGE for live F5 readings. Plain PROBE_DIG is unsupported.'}
+    if query in ('XSC','XSC1','OSCILLOSCOPE'):
+        return {**result,'instrument_hint':'Use native_place_instrument(kind=XSC, x=..., y=...).'}
+    if result['results'] and query in ('74LS74','74LS74N'):
+        return {**result,'package_hint':'74LS_IC 74LS74N exposes both flip-flops in one symbol. Check native_pin_table.'}
+    return result
+
+
 def output_warnings(state):
     """Screen visible terminal groups. A high impedance input is not proof of a floating node."""
     parts = {c['id']: c['ref'] for c in state['components']}
@@ -26,6 +43,16 @@ def output_warnings(state):
             warnings.append(dict(kind='check_dc_path', pins=pins,
                                  reason='Only capacitor/instrument references visible. Verify DC return in model.'))
     return warnings
+
+
+def pin_selector(state, selector):
+    ref, sep, pin = selector.partition('.')
+    sheet, _ = sheet_unit_references(state)
+    hits = [(part, p) for part in sheet['components'] if part['ref']==ref
+            for p in part['pins'] if p['name']==pin]
+    if not sep or len(hits)!=1:
+        raise ValueError(f'Use an unambiguous planning_ref.pin from native_pin_table: {selector}')
+    return hits[0]
 
 
 def select_project(host, path):
@@ -63,12 +90,126 @@ def validate_sequence(indicators, expected, cycles, step, delay, tolerance, time
         raise ValueError('Invalid timing or cycle count')
 
 
-def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeout, reset):
+def spice_voltage(state, target, deck):
+    """Resolve from the actual exported SPICE nodes, never from schematic net numbers."""
+    parts = {p['id']:p for p in state['components']}
+    group = next((g for g in terminal_groups(state['wires']) if target in g), ())
+    # Only two-terminal primitives with known node order are unambiguous.
+    anchors = {}
+    for ident,pin in group:
+        if ident not in parts or pin not in ('1','2') or len(parts[ident]['pins'])!=2:
+            continue
+        key = parts[ident]['ref'].lower()
+        if key and key[0] in 'rclvi':
+            anchors[key[0]+key] = int(pin)
+    nodes = set()
+    for line in deck.splitlines():
+        fields = line.lower().split()
+        if not fields:
+            continue
+        if fields[0]=='.subckt':
+            break
+        idx = anchors.get(fields[0])
+        if idx and len(fields)>2:
+            nodes.add(fields[idx])
+    if len(nodes)!=1:
+        raise ValueError('No unique SPICE node from a connected two-terminal part. Specify V(node) from the RAW vectors.')
+    return f'V({nodes.pop()})'
+
+
+def sampled_changes(rows, selectors):
+    """Only compare consecutive valid samples. Edges between samples are unknown."""
+    summary = {}
+    for index,name in enumerate(selectors):
+        samples = [row['internal'][index] if row['valid'] else '?' for row in rows]
+        changed = [i for i,(a,b) in enumerate(zip(samples,samples[1:]),2)
+                   if a!=b and '?' not in (a,b)]
+        summary[name] = dict(changes=len(changed),first_change_beats=changed[:12],
+                             unknown=samples.count('?'),levels=sorted(set(samples)-{'?'}))
+    return summary
+
+
+def monitor_pins(host, selectors, run):
+    """Add temporary stock probes to a private stopped drawing, restoring its exact snapshot."""
+    if not 1 <= len(selectors) <= 12 or len(set(selectors))!=len(selectors):
+        raise ValueError('Choose 1..12 distinct internal ref.pin signals')
+    if not host.owned or host.interactive_status()['state_name'] not in ('stopped','unprepared'):
+        raise ValueError('Internal probes require a stopped private copy')
+    state = host.call('layoutState')
+    if len(host.call('projects')['projects'])!=1:
+        raise ValueError('Use a single project for temporary probes')
+    names = {p['ref'] for p in state['components']}
+    refs = []
+    edits = []
+    width = state['page']['width']
+    height = max(state['page']['height'],108*len(selectors)+90)
+    edits.append(dict(operation='sheetSize',arguments=dict(width=width+180,height=height)))
+    targets = []
+    for i,selector in enumerate(selectors):
+        part,pin = pin_selector(state,selector)
+        if not pin.get('connections'):
+            raise ValueError(f'Cannot monitor an unwired pin: {selector}')
+        ref = f'XMON{i+1}'
+        if ref in names:
+            raise ValueError(f'Temporary reference already in use: {ref}')
+        refs.append(ref)
+        targets.append((part['id'],pin['name']))
+        edits.append(dict(operation='place',arguments=dict(name='PROBE_DIG_BLUE',ref=ref,
+                                                           x=width+90,y=90+i*108,anchor='center')))
+
+    checkpoint = host.checkpoint()
+    undo,redo = list(host.undo_stack),list(host.redo_stack)
+    host.temporary_probes = True
+    try:
+        host.batch(edits)
+        placed = host.call('layoutState')
+        probe_pins = {p['ref']:p['pins'][0] for p in placed['components'] if p['ref'] in refs}
+        wires = []
+        for ref,selector in zip(refs,selectors):
+            part,src = pin_selector(placed,selector)
+            dest = probe_pins[ref]
+            points = [dict(x=src['x'],y=src['y'])]
+            if src['x']!=dest['x'] and src['y']!=dest['y']:
+                points.append(dict(x=dest['x'],y=src['y']))
+            points.append(dict(x=dest['x'],y=dest['y']))
+            wires.append(dict(operation='connect_endpoints',arguments=dict(
+                source=dict(ref=part['id'],pin=src['name']),target=dict(ref=ref,pin='1'),points=points)))
+        host.batch(wires)
+        after = host.call('layoutState')
+        ids = {p['ref']:p['id'] for p in after['components'] if p['ref'] in refs}
+        groups = terminal_groups(after['wires'])
+        probes = {(ids[r],'1') for r in refs}
+        if ({g-probes for g in groups if g-probes}!=terminal_groups(state['wires'])
+            or not all(any(t in g and (ids[r],'1') in g for g in groups) for t,r in zip(targets,refs))):
+            raise RuntimeError('Temporary probe changed connectivity')
+        # Freshly drawn probes can remain dark until Multisim rebuilds the model.
+        host.restore(host.checkpoint())
+        result = run(refs)
+        result.update(watch=selectors,handles_invalidated=True,
+                      sampled_changes=sampled_changes(result['rows'],selectors))
+        return result
+    finally:
+        host.temporary_probes = False
+        if host.interactive_status()['state_name'] not in ('stopped','unprepared'):
+            raise RuntimeError(f"Stop F5 before restoring: {checkpoint['path']}")
+        host.restore(checkpoint)
+        host.undo_stack[:],host.redo_stack[:] = undo,redo
+
+
+def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeout, reset, monitors=None):
+    from .design_flow import sequence_diagnosis
+    result = _sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeout, reset, monitors)
+    if not result['passed']:
+        result['diagnosis'] = sequence_diagnosis(result, expected, step)
+    return result
+
+
+def _sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeout, reset, monitors=None):
     validate_sequence(indicators, expected, cycles, step, delay, tolerance, timeout)
     refs = [reset] if reset else []
     def snapshot(changes=None):
         return host.call('f5LogicSnapshot', dict(input_refs=refs if changes or previous is None else [],
-                                                 changes=changes or {}, indicator_refs=[] if changes else indicators))
+                                                 changes=changes or {}, indicator_refs=[] if changes else indicators + (monitors or [])))
 
     status = host.interactive_status()['state_name']
     if status not in ('running', 'unprepared', 'stopped'):
@@ -76,6 +217,10 @@ def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeou
     started = status != 'running'
     original = None
     rows = []
+    class SampleDeadline(TimeoutError):
+        pass
+
+    base = None
     deadline = monotonic() + timeout
     previous = None
     max_gap = 0.0
@@ -93,7 +238,7 @@ def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeou
                 previous = now
                 return now, sample
             sleep(.025)
-        raise TimeoutError('F5 sample deadline exceeded')
+        raise SampleDeadline
 
     try:
         if started and not host.control_interactive('start', 10).get('transition_confirmed'):
@@ -126,6 +271,13 @@ def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeou
             valid = abs(now-due) <= tolerance and '?' not in actual
             rows.append(dict(beat=i+1, target_s=due, time_s=now, expected=want, actual=actual,
                              valid=valid, matched=(actual == want if valid else None)))
+            if monitors:
+                rows[-1]['internal'] = ''.join(str(bits[r]) if bits.get(r) in (0,1) else '?' for r in monitors)
+    except SampleDeadline:
+        return dict(rows=rows, indicators=indicators, baseline_s=base, max_poll_gap_s=max_gap,
+                    passed=False, complete=False, reason='sample_deadline', timeout_s=timeout,
+                    last_simulation_time_s=previous, requested=len(expected)*cycles,
+                    next_beat=len(rows)+1, missed=[r['beat'] for r in rows if not r['valid']])
     finally:
         try:
             if original is not None and snapshot({reset: original})['inputs'][reset] != original:
@@ -134,13 +286,14 @@ def sample_f5(host, indicators, expected, cycles, step, delay, tolerance, timeou
             if started and not host.control_interactive('stop', 10).get('transition_confirmed'):
                 raise RuntimeError('F5 did not stop')
     return dict(rows=rows, indicators=indicators, baseline_s=base, max_poll_gap_s=max_gap,
-                passed=all(row['matched'] is True for row in rows),
+                complete=True, passed=all(row['matched'] is True for row in rows),
                 missed=[row['beat'] for row in rows if not row['valid']])
 
 
 def package_table(state):
     packages = {}
     gates = []
+    occupied = {}
     planning, _ = sheet_unit_references(state)
     for part, planned in zip(state['components'], planning['components']):
         ref = part['ref']
@@ -151,9 +304,15 @@ def package_table(state):
                                                 visible=visible,
                                                 hidden=part.get('hidden_power_pins', [])))
         if part.get('stock_model', '').upper() in ('74LS00N', '74LS00'):
-            gates.append(label)
+            outputs = {p['name'].upper() for p in part['pins']}
+            if {'1Y','2Y','3Y','4Y'} <= outputs:
+                packages[ref][-1]['all_gates_present'] = True
+            else:
+                gates.append(label)
+                occupied.setdefault(ref,set()).update(i for i in range(1,5) if f'{i}Y' in outputs)
     groups = [gates[i:i+4] for i in range(0, len(gates), 4)]
     return dict(packages=packages, suggested_ls00_groups=groups,
+                free_ls00_sections={ref: sorted({2,3,4}-used) for ref,used in occupied.items() if used},
                 ls00_allocation=[dict(package_index=i+1, units=dict(zip('ABCD', group)))
                                  for i, group in enumerate(groups)])
 
@@ -192,7 +351,7 @@ def install_lab_tools(server, require_profile, plans, identity, register, manage
         if not 0 <= margin <= 500:
             raise ValueError('Use a margin of 0..500 sheet units')
         with host.lock:
-            state = host.call('circuitState')
+            state = host.call('layoutState')
             result = fit_page(state, margin)
             _, op = sheet_canvas(state, result['canvas'])
             if op and not any(result['shift_required']):
@@ -227,11 +386,26 @@ def install_lab_tools(server, require_profile, plans, identity, register, manage
     @server.checked
     def native_verify_sequence(indicators: list[str], expected: list[str], step_s: float = 1,
                                cycles: int = 1, first_sample_s: float = .5, tolerance_s: float = .2,
-                               timeout_s: float = 90, reset_ref: str | None = None) -> dict:
-        """Sample actual F5 probe states at simulated intervals. Optional active-low reset pulse, otherwise observe current startup. Delay relative to baseline. Use nearest observed sample. Out-of-window samples fail verification. Restores switch and stops only a run it started."""
+                               timeout_s: float = 90, reset_ref: str | None = None,
+                               watch: list[str] | None = None) -> dict:
+        """Check F5 indicators by beat. Optional active-low reset. watch=['U1.CLK','U2.QA'] samples temporary internal probes in order on a stopped managed copy, then restores the sheet and invalidates handles."""
         require_profile()
         with host.lock:
-            return sample_f5(host, indicators, expected, cycles, step_s, first_sample_s, tolerance_s, timeout_s, reset_ref)
+            args = (host, indicators, expected, cycles, step_s, first_sample_s, tolerance_s, timeout_s, reset_ref)
+            if watch:
+                if host.working not in managed_copies:
+                    raise ValueError('Use native_open_copy without output_path for temporary probes')
+                validate_sequence(indicators, expected, cycles, step_s, first_sample_s, tolerance_s, timeout_s)
+                return monitor_pins(host,watch,lambda refs: sample_f5(*args,monitors=refs))
+            result = sample_f5(*args)
+            if not result['passed'] and host.working in managed_copies:
+                sheet,_ = sheet_unit_references(host.call('layoutState'))
+                control_pins = {'CLK','1CLK','2CLK','UP','DOWN','S1','S0','~LOAD','~CLR','CLR','~1CLR','~2CLR'}
+                candidates = [f"{p['ref']}.{q['name']}" for p in sheet['components'] for q in p['pins']
+                              if q['name'] in control_pins and q.get('connections')]
+                if candidates:
+                    result['diagnosis']['suggested_watch'] = candidates[:12]
+            return result
 
     @server.server.tool()
     @server.checked
@@ -301,6 +475,42 @@ def install_lab_tools(server, require_profile, plans, identity, register, manage
 
     def plot(raw_path):
         return host.read_waveform(raw_path, 0, 2**31-1)
+
+    @server.server.tool()
+    @server.checked
+    def native_measure_oscillation(signal: str, period_hint_s: float, use_initial_conditions: bool = True,
+                                   threshold: float | None = None) -> dict:
+        """Run a self-starting oscillator transient and measure T, f and high duty. signal is ref.pin (U1.OUT) or V(node). Uses 12 estimated periods, skips first two. UIC bypasses the DC operating point for this run only."""
+        if not isfinite(period_hint_s) or not 0 < period_hint_s < 1e6:
+            raise ValueError('Provide a positive finite period estimate in seconds below 1e6')
+        with host.lock:
+            if host.interactive_status()['state_name'] not in ('unprepared','stopped'):
+                raise ValueError('Stop F5 before transient analysis')
+            state = host.call('circuitStateWithPower', {})
+            name = signal
+            if not (signal.upper().startswith('V(') and signal.endswith(')')):
+                part, pin = pin_selector(state,signal)
+                target = (part['id'],pin['name'])
+                name = None
+            step, stop = max(period_hint_s/5000, min(period_hint_s/200, 1e-6)), 12*period_hint_s
+            run = host.run_analysis(analysis='tran',step=step,stop=stop,
+                                    use_initial_conditions=use_initial_conditions)
+            path = run['raw_path']
+            if name is None:
+                deck = Path(run['netlist_path']).read_text(encoding='utf-8',errors='replace')
+                try:
+                    name = spice_voltage(state,target,deck)
+                except ValueError as exc:
+                    return dict(measured=False,raw_path=path,reason=str(exc),next_tool='native_measure_signal',
+                                voltage_vectors=[v['name'] for v in run['vectors'] if v['kind']=='voltage'][:40])
+            result = dict(signal=signal, vector=name, raw_path=path, step_s=step, stop_s=stop,
+                          use_initial_conditions=use_initial_conditions, warnings=output_warnings(state))
+            try:
+                values = measure(*vector(plot(path),name,2*period_hint_s),threshold)
+            except ValueError as exc:
+                return dict(result, measured=False, reason=str(exc), next_tool='native_measure_signal',
+                            voltage_vectors=[v['name'] for v in run['vectors'] if v['kind']=='voltage'][:40])
+            return dict(result, measured=True, **values)
 
     @server.server.tool()
     @server.checked
@@ -386,5 +596,6 @@ def install_lab_tools(server, require_profile, plans, identity, register, manage
         """Search the native database by name or Chinese lab alias such as 逻辑开关, 与非门, 双向移位寄存器. A speaker part need not be an XLV instrument."""
         if limit is not None and limit < 1:
             raise ValueError('Invalid search size')
-        return host.call('librarySearch', dict(query=ALIASES.get(query.strip(), query), limit=limit,
-                                               family=family, group=group))
+        result = host.call('librarySearch', dict(query=ALIASES.get(query.strip(), query), limit=limit,
+                                                 family=family, group=group))
+        return library_feedback(result)

@@ -37,11 +37,24 @@
 
 ### 原理图排版与布线
 
-先调用 `native_export_image`，省略 `output_path`，直接查看整张原理图。确定哪段线绕行、哪个接点挤在一起、哪些器件移位能拉直走线，再选择布线工具。调整后复看整图，细节看不清时传 `region` 放大。预览会直接返回 MCP 图片并清理临时文件。需要保存成品图时才传 `output_path`。如果客户端没有把图片交给模型，可用它的图片查看器打开导出的 PNG，或说明图面尚待复核。网表和布局诊断用于验证连接和定位问题。
+整图规划会尝试合并公共干线上的相邻分支、调整反馈线的分支位置，并为并接引脚保留外引空间。若预览返回 `plan_scope=reopen_same_source`，断线后可在空会话向 `native_apply_layout_plan` 同时传回原 `plan_id` 和 `recover_source_path`。工具会重开原件的临时副本，重新规划，只有源文件、图面和操作摘要一致时才应用。若返回 `preview_changed`，需重新查看方案。恢复范围限于未应用的默认整图方案，不包含断线前未保存的手工修改。结束时按新返回的 `temporary_working_copy` 清理副本。
 
-整理整张原理图时，在工程副本上调用 `native_plan_sheet_layout`。用 `blocks` 给输入、逻辑、输出和反馈等功能块各列一组器件编号，如 `{"inputs":["K1","K2"],"logic":["U1"],"outputs":["Y1","Y2"]}`。工具比较成组移动、端子对齐和原位重布线，可用 `fixed_refs` 锁定摆位，或用 `canvas: [宽, 高]` 扩大图纸。指定 `supply_load_pins` 时，工具还会尝试把所选负载接到已有的同网主线，单独报告供电支路的变化。推荐方案返回 `plan_id`，可用 `native_apply_layout_plan` 一次应用，需要时可导出前后图。没有推荐方案时，工具会列出候选的指标和冲突，供调整功能块划分后再试。
+已有图先用 `native_export_image` 查看整图，省略 `output_path` 即可。需要先看效果时传 `preview_image=true`，红色标出变化的走线，方框代表示意器件，电源干线专项编辑需应用后看原生图。优先调用 `native_plan_sheet_layout({})`，按复杂度自动分配时间，在同一次预览中按需完成引脚外引、全局布局和局部重布。只有个别绕行需要修正时再单独选线。只验证功能时可以跳过排版。
 
-可省略 `blocks`，让整图工具按原生网络和器件所在的行列推断成组器件。返回值会列出推断分组，必要时可显式指定。`native_plan_sheet_layout` 会把竞争同一片区域的导线一起试排，也会试着收紧没有器件、标签或导线拐点的走廊，保留穿过该走廊的导线顺序。
+| 返回的 `next_action` | 下一步 |
+| --- | --- |
+| `review_plan` | 对照 `geometry` 中的原值和预计值，确认移动范围和接线。选用时在同一副本上把 `plan_id` 传给 `native_apply_layout_plan`。预览的 `after_apply` 说明应用后的预计步骤。 |
+| `global_layout` | 预算不足以完成外引后的全局规划，或局部选线超出范围。按 `next_tool` 和 `next_arguments` 再预览全图，保留原来的锁定范围。 |
+| `review_image` | 停止自动搜索。用 `native_check_layout(review_image=true)` 看原生图。已有图片时直接复核，注意引脚、反馈和接点。 |
+| `inspect_issues` | 定位已有冲突或 `delivery.blockers`，优先处理遮挡和异网重叠。引脚进线方向异常时，`pin_approach_hints` 列出前五处导线、引脚及朝外方向。 |
+| `revise_wiring` | 没有可安全应用的接线方案。查看 `rejections` 或 `tradeoffs`，修正接线、分组或可用空间。 |
+| `plan_wiring` / `verify_nets` | 前者只应用了摆位，接线需另行规划。后者需对照预期核对引脚网络和隐藏电源。 |
+
+规划只做预览。优先在同一个 MCP 会话、同一副本上应用 `plan_id`。若会话断开且返回了 `plan_scope=reopen_same_source`，可用 `native_open_copy` 重新打开完全相同的源文件，再提交原 `plan_id`。工具重新规划，来源、图面及操作均匹配才会应用。若返回 `applied=false` 和 `recovery=preview_changed`，请审阅新预览。其他计划只在原会话有效。未保存的编辑不会随计划恢复。
+
+默认 `status` 为 `planned`、`unchanged` 或 `no_safe_plan`。相邻同网引脚可先用 `expand_pin_banks` 外引两个网格，再用原生接点汇接。评分同时考虑交叉、间距、折弯和引脚可读性。新增网络会增加预计线长。几何检查不能代替电气验证。探针及电源类符号的引脚已伸出至少一格时，可在端点垂直接入；芯片引脚仍需朝外引出，反向穿入元件的走线始终需要检查。
+
+用 `fixed_refs` 锁定器件，`blocks` 指定分组，`canvas` 扩大画布，`supply_load_pins` 指定已有同网主线上的负载。用 `include_details=true` 查看候选和路径。`budget_ms` 为 25～30000 毫秒的软限制，`search` 只记录规划时间。达到预算无需重复相同搜索。旧调用中的 `fast`、`balanced`、`quality` 统一使用自适应算法和精简返回。局部修线会检查整图，避免为修正进线方向引入多余折弯。
 
 刚放完元件时，可以用 `planned_nets` 先预览摆位和进线通道，例如 `{"addr0":[["K1","OUT"],["U1","A"]]}`。每个网络先写驱动引脚，再写负载引脚。工具比较引脚对齐、相邻开关错列与共用进线区域，返回预计的 `planned_routes`。设置 `wire_planned_nets: true` 后，应用 `plan_id` 会一起完成摆位和原生接线，并在分叉处创建接点。默认只应用摆位和已有导线的调整。候选方案在内存中比较，复用一个工作副本，确认后再保存成品。要丢弃并关闭临时副本，调用 `native_close_copy` 并传入 `save_changes: false` 和副本的绝对路径 `discard_copy_path`，再清理或复用该路径。计划中每个引脚只能属于一个网络，并且在当前图面上是空闲的。
 
@@ -282,6 +295,10 @@ python -m pip check
 
 ### Lab workflows
 
+- For self-starting oscillators try `native_measure_oscillation(signal="U1.OUT", period_hint_s=0.001)`. The default UIC skips the DC operating point for this run only. Use an explicit RAW vector such as `V(5)` if the pin has no unambiguous connection to a two-terminal SPICE primitive. Check the returned cycle count and warnings.
+- On a stopped managed copy, add `watch=["U2.QA","U1.S0"]` to `native_verify_sequence`. Each row's internal bits follow that order. Sampling can miss pulses. Refresh handles after restoration.
+
+- On a blank managed sheet use `native_build_circuit` with parts and driver-first nets. Logical 74LS00N A/B/Y gates share physical packages. Stock digital switches get unique keys. Inspect `wired` and `stage_path` before continuing. Use `native_place_instrument` for XLV or XSC. On a fresh managed sheet the first save checks for layout improvements unless a plan was already applied. Set `auto_layout=false` to keep exact positions.
 - In `native_edit_batch`, place a 74LS00N gate A, then use its actual `package_ref` and `gate_index` 2–4 for the other gates. Omit the new reference. Check `native_pin_table` before wiring.
 - Preview `native_distribute_ground` for downward branches along a shared analog ground rail. Apply only after checking clearance. Named rails are preserved.
 - With real-time pacing enabled and F5 stopped, use `native_compare_startup` for an active-low reset switch. Check missed samples before interpreting mismatches.
@@ -343,6 +360,10 @@ python -m unittest discover -s tests -v
 ### 实验电路补充操作
 
 - native_create_circuit 和 native_open_copy 默认同时打开符号与印迹管脚名称。传 show_pins=false 保留原设置。native_pin_display 可单独检查或设置当前图纸。
+- 对自激振荡器，可用 `native_measure_oscillation(signal="U1.OUT", period_hint_s=0.001)`。周期估值单位是秒。默认仅本次使用初始条件启动，跳过直流工作点。取约 12 个估计周期，跳过最初 2 个估计周期后统计实际完整周期。引脚要能通过同网的二端元件定位到导出的 SPICE 节点，否则按返回的 RAW 向量名测量。注意核对供电极性和直流通路。
+- 在停止的托管副本中，给 `native_verify_sequence` 添加 `watch=["U2.QA","U1.S0"]` 可同步观察内部引脚。每行的 `internal` 按此顺序排列。临时探针会改变负载，采样点间可能漏掉短脉冲。结束后自动恢复，需刷新句柄。原图验收应单独运行不带探针的测试。
+- 新建托管空白图后，可将元件列表和网络表一起交给 `native_build_circuit`。例如 `parts=[{"ref":"A","name":"INTERACTIVE_DIGITAL_CONSTANT"},{"ref":"GM","name":"PROBE_DIG_GREEN"}]`，`nets={"signal":[["A","OUT"],["GM","1"]]}`。驱动端写在最前。工具为开关分配按键，按 A、B、Y 指定的 74LS00N 门自动合封。查看 `wired` 和阶段快照路径，若仅放置成功就从当前图继续接线。
+- `native_place_instrument` 可在托管副本放置 XLV 扬声器、XSC 示波器。手动分批建图时，首次保存前默认尝试自动布局，已应用过布局的工程跳过。要保留位置用 `auto_layout=false`。用 `native_get_circuit_state` 查阅阶段快照，用 `native_open_copy` 从快照恢复。时序检查失败时，先核对漏采和首个错误节拍。
 - native_edit_batch 放置 74LS00N 时先放 A 门，再给后续放置操作的 arguments 传 package_ref（如 U1）和 gate_index（2、3、4）。用 native_pin_table 对照各单元的物理脚号。
 - native_distribute_ground 预览把单个模拟地共用干线上的向下支路改为就近接地。apply=true 执行并核对端点分组。保留直连支路。
 - native_compare_startup 在停止的副本上比较高电平启动与低脉冲复位。先启用实时仿真，按实际节拍检查 missed。

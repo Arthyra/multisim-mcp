@@ -194,7 +194,7 @@ def shared_channel_options(state, wire_ids):
     return result
 
 
-def compact_corridors(state, movable_refs):
+def compact_corridors(state, movable_refs, *, margin=54):
     """Close unused space with a monotone translation on one side of a clear strip."""
     parts = state['components']
     wires = state['wires']
@@ -212,7 +212,7 @@ def compact_corridors(state, movable_refs):
         intervals.sort()
         edge = intervals[0][1]
         for start, end in intervals[1:]:
-            shift = int((start - edge - 54) // 9) * 9
+            shift = int((start - edge - margin) // 9) * 9
             if shift >= 18:
                 crossing = sum((a[axis] <= edge and b[axis] >= start) or
                                (b[axis] <= edge and a[axis] >= start)

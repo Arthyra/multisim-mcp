@@ -1,5 +1,6 @@
 """Physical drawing measurements in Multisim's 96 units per inch."""
 from itertools import pairwise
+import re
 from math import ceil
 
 from .wiring import distinct_wire_crossings, normalized, wire_overlaps
@@ -45,6 +46,72 @@ def fit_page(state, margin=54):
     return result
 
 
+def bank_irregularity(state):
+    # Compare pitch only within a bank of identical one-pin loads on the same device.
+    from collections import defaultdict
+    parts = {p['id']: p for p in state['components'] if p.get('id') and len(p.get('pins', ())) == 1
+             and not rail_name(p)}
+    banks = defaultdict(set)
+    for wire in state['wires']:
+        a, b = wire['source'], wire['target']
+        for end, peer in ((a,b),(b,a)):
+            part = parts.get(end.get('component_id'))
+            if part and peer.get('component_id') and peer['component_id'] not in parts:
+                box = part['body_bounds']
+                banks[peer['component_id'], end.get('pin'), box['right']-box['left'],
+                      box['bottom']-box['top']].add((end['x'], end['y']))
+    penalty = 0
+    for bank in banks.values():
+        if len(bank) >= 3:
+            a,b = sorted(zip(*bank), key=lambda axis: max(axis)-min(axis))
+            gaps = [v-u for u,v in pairwise(sorted(b))]
+            penalty += min(8, (max(a)-min(a)+max(gaps)-min(gaps))/18)
+    return penalty
+
+
+def readable_change(before, after):
+    """A pin-direction fix alone cannot justify an extra zigzag."""
+    removed = before['crossings'] - after['crossings']
+    return (removed >= 0 and after['cost'] < before['cost']
+            and after['pin_edge_links'] <= before['pin_edge_links']
+            and after['bends'] <= before['bends'] + 2 * removed
+            and after['short_leads'] <= before['short_leads'] + removed)
+
+
+def flow_penalty(state):
+    """Weak preferences only for identifiable drivers, rail symbols and feedback."""
+    rails = {p.get('id'): rail_name(p) for p in state['components'] if p.get('pins') and p.get('id')}
+    siblings = {}
+    penalty = 0
+    for w in state['wires']:
+        a,b = w['source'],w['target']
+        if not all('x' in end and 'y' in end for end in (a,b)):
+            continue
+        for driver,load in ((a,b),(b,a)):
+            rail = rails.get(driver.get('component_id'))
+            if rail:
+                dy = driver['y']-load['y']
+                if dy and (dy > 0) != (rail in ('GND','VSS')):
+                    penalty += 2
+                break
+            name = str(driver.get('pin') or '').upper()
+            if not re.fullmatch(r'~?[0-9]*(?:Y|OUT|Z|Q[A-D]?)',name):
+                continue
+            dx = load['x']-driver['x']
+            if dx < -36:
+                control = str(load.get('pin') or '').upper().lstrip('~0123456789')
+                if control in ('CLR','RESET','LOAD','PRE','D','RST','SR','SL'):
+                    ys = [driver['y'],load['y']]
+                    if not any(p['y'] < min(ys)-18 or p['y'] > max(ys)+18 for p in w['points']):
+                        penalty += 1
+                else:
+                    penalty += 2
+            if dx and load.get('component_id') and name.endswith(('Y','OUT','Z')):
+                siblings.setdefault(load['component_id'],set()).add(dx>0)
+            break
+    return penalty + 3*sum(len(s)>1 for s in siblings.values())
+
+
 def route_cost(state):
     length = bends = 0
     detours, supplies = [], []
@@ -64,8 +131,36 @@ def route_cost(state):
             supplies.append(wire['id'])
     crossings = sum(len(points) for _, points in distinct_wire_crossings(state['wires']))
     # Cost in equivalent grid steps. Electrical and collision checks take precedence.
-    cost = 12 * crossings + 5 * len(detours) + 4 * len(supplies) + 2 * bends + length / 36
-    return dict(cost=round(cost, 2), crossings=crossings, bends=bends, length=length,
+    from .wiring import wire_spacing_issues, pin_exit, direction, side_entry_parts, valid_approach
+    flexible = side_entry_parts(state["components"])
+    bodies = {p['id']: p['body_bounds'] for p in state['components'] if p.get('body_bounds')}
+    approaches = short_leads = 0
+    for wire in state['wires']:
+        pts = normalized((p['x'],p['y']) for p in wire['points'])
+        if len(pts) < 2:
+            continue
+        for k,i,j in (('source',0,1),('target',-1,-2)):
+            pin = wire[k]
+            box = bodies.get(pin.get('component_id'))
+            if not box or 'x' not in pin or 'y' not in pin:
+                continue
+            side = pin_exit(pin,box)
+            if side:
+                if not valid_approach(pin, box, side, direction(pts[i],pts[j]), flexible):
+                    approaches += 1
+                elif len(pts)>2 and sum(abs(a-b) for a,b in zip(pts[i],pts[j])) < 18:
+                    short_leads += 1
+    crowded = sum(hit['parallel_length'] for hit in wire_spacing_issues(state['wires']))
+    cost = (16 * crossings + 6 * len(detours) + 4 * len(supplies) + 3 * bends + length / 72
+            + 8 * approaches + 4 * short_leads + crowded/54)
+    from .network_routing import pin_edge_links
+    straps = sum(1 for _ in pin_edge_links(state))
+    # A legible pin stub is worth an extra bend and two grid steps.
+    flow = flow_penalty(state)
+    cost += 4 * straps + flow
+    irregularity = bank_irregularity(state)
+    return dict(flow_penalty=flow, pin_edge_links=straps, wrong_approaches=approaches, short_leads=short_leads,
+                crowded_length=crowded, cost=round(cost + irregularity, 2), bank_irregularity=round(irregularity, 2), crossings=crossings, bends=bends, length=length,
                 detour_ids=detours, long_supply_ids=supplies)
 
 

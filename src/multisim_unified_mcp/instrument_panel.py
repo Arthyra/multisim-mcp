@@ -89,3 +89,168 @@ def speaker(pid, ref, play=False, duration_s=None, sample_rate=None):
     return dict(ref=ref, panel_open=True, panel_class=gui.GetClassName(panel), play_control_found=len(buttons)==1, play_enabled=ready,
                 editable_fields=list(editable), requested_fields=changes, playback_requested=play,
                 audio_output_verified=False)
+
+def decline_convergence(pid, title):
+    """Decline only the owned simulator's explicit invitation to change solver settings."""
+    import win32gui as gui
+    import win32process
+    if title not in ('仿真错误', 'Simulation Error'):
+        return False
+    matches = []
+    def inspect(window, _):
+        if (win32process.GetWindowThreadProcessId(window)[1] == pid and gui.IsWindowVisible(window)
+                and gui.GetWindowText(window) == title and gui.GetClassName(window)=='#32770'):
+            no = gui.GetDlgItem(window, 7)
+            if (no and gui.GetClassName(no)=='Button' and gui.IsWindowEnabled(no)
+                    and gui.GetDlgItem(window,6)):
+                matches.append(no)
+        return True
+    gui.EnumWindows(inspect,None)
+    if len(matches)!=1 or not any(re.search('收敛助手|convergence assistant',t,re.I)
+                                 for t in dialog_text(pid,title)):
+        return False
+    gui.PostMessage(matches[0],0xF5,0,0)  # BM_CLICK, IDNO only
+    return True
+
+
+def place_instrument(host, kind, x, y):
+    """Run a discovered NI command on the private document, then snap the symbol to the grid."""
+    import win32gui as gui
+    import win32process
+    from time import sleep, monotonic
+    from .wiring import terminal_groups, inside, overlaps
+    if not host.owned or not host.agent:
+        raise ValueError('Open a private working copy before placing instruments')
+    if host.interactive_status()['state_name'] not in ('stopped','unprepared'):
+        raise ValueError('Stop F5 first')
+    hwnd = int(host.agent.exports_sync.identity()['hwnd'],16)
+    if win32process.GetWindowThreadProcessId(hwnd)[1]!=host.process.pid:
+        raise RuntimeError('Editor identity changed')
+    projects = host.call('projects')['projects']
+    if len(projects)!=1 or not projects[0]['selected']:
+        raise ValueError('Instrument placement needs a single working document')
+    bars = []
+    def find_toolbar(w,_):
+        if gui.GetDlgCtrlID(w)==59468 and gui.GetClassName(w).startswith('BCGToolBar:'):
+            bars.append(w)
+        return True
+    gui.EnumChildWindows(hwnd,find_toolbar,None)
+    bar = bars[0] if len(bars)==1 else None
+    if not bar or not gui.GetClassName(bar).startswith('BCGToolBar:'):
+        raise RuntimeError('Multisim Instruments toolbar unavailable')
+    ids = [n for label,n in host.call('instrumentCommands',dict(bar=bar))['result']
+           if label==kind and 0<n<65535]
+    if len(ids)!=1:
+        raise ValueError(f'{kind} command unavailable or ambiguous on this installation')
+    mdi = gui.FindWindowEx(hwnd,0,'MDIClient',None)
+    child = gui.SendMessage(mdi,0x229,0,0)
+    view = gui.GetDlgItem(child,59648)
+    if not view or not gui.GetClassName(view).startswith('AfxFrameOrView'):
+        raise RuntimeError('Expected an active schematic view')
+    before = host.call('layoutState')
+    old = {c['id'] for c in before['components']}
+    bounds = before['page']['bounds']
+    if not (bounds['left']<x<bounds['right'] and bounds['top']<y<bounds['bottom']):
+        raise ValueError('Place the instrument center inside the sheet')
+    checkpoint = host.checkpoint()
+    try:
+        gui.PostMessage(hwnd,0x111,ids[0],0)
+        sleep(.8)
+        if gui.SendMessage(mdi,0x229,0,0)!=child:
+            raise RuntimeError('Active sheet changed')
+        _,_,width,height = gui.GetClientRect(view)
+        pos = min(300,width//2) | (min(230,height//2)<<16)
+        for msg in (512,513,514):
+            gui.PostMessage(view,msg,int(msg==513),pos)
+        end = monotonic()+5
+        while True:
+            sleep(.2)
+            added = [p for p in host.call('layoutState')['components'] if p['id'] not in old]
+            if added or monotonic()>end:
+                break
+        gui.PostMessage(view,256,27,0)
+        if len(added)!=1 or not added[0]['ref'].startswith(kind):
+            raise RuntimeError('No unique instrument returned after placement')
+        part = added[0]
+        box = part['body_bounds']
+        dx = 9*round((x-(box['left']+box['right'])/2)/9)
+        dy = 9*round((y-(box['top']+box['bottom'])/2)/9)
+        if dx or dy:
+            host.call('move',dict(ref=part['id'],dx=dx,dy=dy))
+        after = host.call('layoutState')
+        item, = [c for c in after['components'] if c['id']==part['id']]
+        if (not inside(item['bounds'],bounds) or any(overlaps(item['bounds'],p['bounds'])
+                for p in before['components']) or terminal_groups(before['wires'])!=terminal_groups(after['wires'])
+                or len(after['wires'])!=len(before['wires']) or len(after['components'])!=len(old)+1):
+            raise RuntimeError('Instrument overlaps existing artwork or changes wiring')
+        host.call('markModified')
+    except Exception:
+        if gui.IsWindow(view):
+            gui.PostMessage(view,256,27,0)
+        host.restore(checkpoint)
+        raise
+    host.undo_stack.append(checkpoint)
+    host.redo_stack.clear()
+    host.topology_dirty = True
+    return dict(ref=item['ref'],pins=item['pins'],bounds=item['bounds'],undo_depth=len(host.undo_stack))
+
+
+SWITCH_DIALOG = ('交互式数字常数','Interactive Digital Constant','INTERACTIVE_DIGITAL_CONSTANT')
+
+
+def assign_switch_key(host,ref,key):
+    """Only immediately after placing a single selected stock switch on a managed sheet."""
+    import win32gui as gui
+    import win32process
+    from time import monotonic,sleep
+    hwnd = int(host.agent.exports_sync.identity()['hwnd'],16)
+    pid = host.process.pid
+    if not host.owned or win32process.GetWindowThreadProcessId(hwnd)[1]!=pid:
+        raise RuntimeError('Expected a private editor')
+    # Edit > Properties on the pinned 14.3 build.
+    gui.PostMessage(hwnd,273,40116,0)
+    matches = []
+    def find(w,_):
+        if (win32process.GetWindowThreadProcessId(w)[1]==pid and gui.GetClassName(w)=='#32770'
+                and gui.GetWindowText(w) in SWITCH_DIALOG):
+            matches.append(w)
+        return True
+    deadline = monotonic()+6
+    while not matches and monotonic()<deadline:
+        sleep(.1)
+        gui.EnumWindows(find,None)
+    if len(matches)!=1:
+        raise RuntimeError('Expected newly placed switch properties')
+    dialog, = matches
+    try:
+        controls = []
+        def collect(c,_):
+            if gui.GetDlgCtrlID(c)==10542 and gui.GetClassName(c)=='ComboBox':
+                controls.append(c)
+            return True
+        sleep(.2)
+        gui.EnumChildWindows(dialog,collect,None)
+        box, = controls
+        ex = gui.GetParent(box)
+        page = gui.GetParent(ex)
+        import ctypes
+        index = ' ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.index(key)
+        if gui.SendMessage(box,326,0,0)!=37 or gui.SendMessage(box,329,index,0)!=1:
+            raise RuntimeError('Unexpected switch key list')
+        label = ctypes.create_unicode_buffer(8)
+        ctypes.windll.user32.SendMessageW(box,328,index,label)
+        if label.value!=key or gui.SendMessage(box,334,index,0)!=index:
+            raise RuntimeError(f'Key {key} unavailable')
+        gui.SendMessage(page,273,10542+65536,ex)
+        gui.PostMessage(gui.GetDlgItem(dialog,1),245,0,0)
+        deadline = monotonic()+4
+        while gui.IsWindow(dialog) and monotonic()<deadline:
+            sleep(.08)
+        if gui.IsWindow(dialog):
+            raise RuntimeError('Could not confirm switch key')
+    finally:
+        if gui.IsWindow(dialog):
+            gui.PostMessage(dialog,16,0,0)
+    item, = [p for p in host.call('layoutState')['components'] if p['ref']==ref]
+    if not any(v['kind']=='value' and v['text'].split('=')[-1].strip()==key for v in item['labels']):
+        raise RuntimeError(f'Cannot verify key {key} on {ref}')

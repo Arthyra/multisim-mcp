@@ -23,6 +23,13 @@ Add this stdio configuration to your MCP client (Windows):
 
 The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Run `npx -y multisim-mcp@latest update` and reconnect the client to upgrade. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
 
+## Local release candidate v0.10.0rc1
+
+- Build a blank managed sheet from parts and nets with `native_build_circuit`. The gateway packs 74LS00N gates, assigns switch keys and checks connectivity. Use `auto_layout=false` to preserve manual placement on first save.
+- Watch internal pins with `native_verify_sequence` on a stopped managed copy. The gateway restores the original diagram after sampling. Refresh handles afterwards.
+- Measure a transient oscillator waveform with `native_measure_oscillation`. Use a pin with a verifiable netlist mapping or an explicit voltage vector.
+- Place XLV and XSC instruments on managed copies. Recover work from stage checkpoints. Instrument placement alone does not confirm playback.
+
 ## What's new in v0.9.0
 
 - New sheets and working copies show symbol pin names and footprint pin numbers by default. Set `show_pins=false` to keep the original settings. Global Multisim preferences stay unchanged.

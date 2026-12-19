@@ -26,7 +26,7 @@ def review_reasons(metrics, baseline, new_issues, *, replacing=False):
 
 
 def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path, check_layout, blocks=None,
-                      *, replacing=False):
+                      *, replacing=False, budget=None):
     parts = {part['ref']: part for part in state['components']}
     connected = {wire[side]['id'] for wire in state['wires'] for side in ('source', 'target')}
     seen = set(connected)
@@ -126,8 +126,17 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
     orders = (('', hypothetical), (' + reverse', hypothetical[::-1]),
                           (' + inputs_first', sorted(hypothetical, key=lambda w: w['id'] not in switch_ids)),
                           (' + feeders_first', sorted(hypothetical, key=lambda w: w['id'] not in feeder_ids)))
+    from .layout_search import gate_trials, orient, routing_order
+    if budget:
+        drafts[0]['priority_routing'] = True
+        drafts.sort(key=lambda d: (d['name'] != 'current', not d['name'].startswith('signal_flow_')))
+        drafts[1:1] = [{**drafts[0], **trial, 'reroute': list(dict.fromkeys([*planned_ids, *trial['reroute']]))}
+                       for trial in gate_trials(combined, movable)]
+        orders = (('', routing_order(hypothetical)), (' + original', hypothetical), *orders[1:])
     visited = set()
     for index, (suffix, order) in enumerate(orders):
+        if index and budget and budget.expired(.75):
+            break
         signature = tuple(wire['id'] for wire in order)
         if signature in visited:
             continue
@@ -139,8 +148,11 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
                           tuple(candidate['metrics'][key] for key in PLACEMENT_METRICS))
             names = {candidate['name'] for candidate in best[:12]}
             scope = [draft for draft in drafts if draft['name'] == 'current' or draft['name'] in names]
-        variants = [{**draft, 'name': draft['name'] + suffix} for draft in scope]
-        evaluated.extend(compare_placements(state_for_order, variants, intersects, orthogonal_path)['candidates'])
+        variants = [{**draft, 'name': draft['name'] + suffix,
+                     'priority_routing': not index and draft.get('priority_routing', False)} for draft in scope]
+        fraction = .70 if not budget else (.5 if not index else .75)
+        evaluated.extend(compare_placements(state_for_order, variants, intersects, orthogonal_path,
+                                             budget=budget, fraction=fraction)['candidates'])
     def switch_bends(item):
         total = 0
         for route in item['planned_routes']:
@@ -161,18 +173,24 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
     banks = {ref: [ref] for ref, ids in receiver_wires.items() if len(ids) >= 2}
     seeds = sorted((candidate for candidate in evaluated if 'metrics' in candidate), key=rank)[:3]
     for seed in seeds:
+        if budget and budget.expired(.9):
+            break
         initial = seed
         routes = {route['wire_id']: route for route in seed['routes']}
-        drawing = preview_route_state(combined, seed['moves'], {}, routes.values())
+        drawing = preview_route_state(orient(combined, seed.get('transforms')), seed['moves'], {}, routes.values())
         covered_labels = {issue[1] for issue in checked_layout_issues(drawing, check_layout, intersects)
                           if issue[0] == 'wire_overlaps_label' and issue[1] in planned_ids}
         windows = [covered_labels] if 1 <= len(covered_labels) <= 4 else []
         windows.extend(set(issue['wire_ids']) for issue in list(repeated_crossing_issues(drawing['wires']))[:2])
         windows.extend(routing_neighborhoods(drawing, banks, limit=2))
         for neighborhood in windows:
+            if budget and budget.expired(.9):
+                break
             window = neighborhood & planned_ids.keys()
             if not window:
                 continue
+            if budget:
+                budget.windows += 1
             options = plan_local_routing(drawing, intersects, window,
                                          extra_routes=shared_channel_options(drawing, window),
                                          preserve_pin_clearance=True,
@@ -188,6 +206,9 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
                     seed = {**seed, 'metrics': metrics, 'routes': list(routes.values())}
                     drawing = trial
                     break
+        if budget and seed is initial and budget.windows >= 3:
+            budget.plateaus += 1
+            break
         if seed is not initial:
             evaluated.append({**seed, 'name': seed['name'] + ' + shared_channels'})
 
@@ -199,10 +220,10 @@ def plan_unwired_sheet(state, planned_nets, movable, intersects, orthogonal_path
         if routes is None:
             continue
         candidate['routes'] = [route for route in routes if route['wire_id'] not in planned_ids]
-        drawing = preview_route_state(state, candidate['moves'], {}, candidate['routes'])
+        drawing = preview_route_state(orient(state, candidate.get('transforms')), candidate['moves'], {}, candidate['routes'])
         if checked_layout_issues(drawing, check_layout, intersects) - original_issues:
             candidate['reason'] = 'Placement introduces issues on the current sheet'
-        preview = preview_route_state(combined, candidate['moves'], {}, routes)
+        preview = preview_route_state(orient(combined, candidate.get('transforms')), candidate['moves'], {}, routes)
         candidate['quality'] = route_cost(preview)
         issues = checked_layout_issues(preview, check_layout, intersects)
         candidate['review_reasons'] = review_reasons(candidate['metrics'], baseline, issues - original_issues,

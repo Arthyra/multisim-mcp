@@ -23,6 +23,13 @@ npx -y multisim-mcp --doctor
 
 网关默认安装到 `%LOCALAPPDATA%\multisim-mcp`。更新运行 `npx -y multisim-mcp@latest update`，重连客户端。也可使用安装器生成的 `multisim.client.toml`。自定义解释器或 Multisim 目录可通过 `-Python64`、`-Python32`、`-MultisimPath` 指定。DeepSeek Harness 用户可另外安装 [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp)，将 `installDir` 设置为网关目录。
 
+## v0.10.0rc1 本地候选版
+
+- 空白托管工程用 `native_build_circuit` 一次提交元件和网络。支持 74LS00N 自动合封、开关键分配、全图布线与接线核对。常规批量建图首次保存时也会尝试自动布局，可设 `auto_layout=false` 保留摆位。
+- `native_verify_sequence` 支持临时探测内部引脚。可查看首个错误节拍、采样间隔和各引脚在采样点之间的状态变化。完成后恢复原图，旧句柄需要刷新。
+- `native_measure_oscillation` 按周期估值运行瞬态分析，从实际波形测量周期、频率和高电平占空比。可按引脚定位有明确网表映射的电压节点。
+- 支持放置 XLV 和 XSC。增加阶段快照与数值分析失败恢复。仪器放置、数值波形与实际播放分别验证。
+
 ## v0.9.0 更新
 
 - 新建图纸和打开工作副本时，默认显示符号管脚名称和印迹管脚名称。用 `show_pins=false` 沿用原设置。Multisim 全局偏好保持不变。
@@ -33,6 +40,8 @@ npx -y multisim-mcp --doctor
 升级后请重新连接 MCP 客户端。自绘扬声器面板仍需手动播放。详见[实验操作](QUICKSTART.md#实验电路补充操作)。
 
 ## 原理图布线
+
+- **按电路复杂度自动规划。** `native_plan_sheet_layout` 自动分配搜索时间，连续多次没有改善时提前结束该轮搜索。默认返回推荐方案和图面指标变化。交付前可用 `native_check_layout(review_image=true)` 一次查看原生图和布局问题。
 
 - **先按引脚摆位，再规划走线。** 整图规划可按网络推断器件分组，也支持手动分组和锁定位置。工具比较不同摆位和走线通道，尽量减少折弯、交叉和过密的平行线。
 - **同一网络共用主干。** 新接线可以在同一次编辑中生成导线和原生分叉接点。已有电路可局部重排，并把交叉、重叠或长距离贴得过近的邻线一起纳入比较。

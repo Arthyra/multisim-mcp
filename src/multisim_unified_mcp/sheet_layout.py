@@ -292,7 +292,7 @@ def sheet_canvas(state, canvas):
     return expanded, sheet_edit
 
 
-def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_path, check_layout):
+def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_path, check_layout, *, budget=None, expand_banks=True):
     from .drawing_review import route_cost, supply_trials
     proposals = block_proposals(state, blocks, fixed_refs)
     movable = {ref for refs in blocks.values() for ref in refs} - set(fixed_refs)
@@ -304,7 +304,62 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
     baseline_issues = checked_layout_issues(state, check_layout, intersects)
     expanded, sheet_edit = sheet_canvas(state, canvas)
 
-    compared = compare_placements(expanded, proposals, intersects, orthogonal_path)
+    from .layout_search import gate_trials, orient
+    bank = None
+    drawing = expanded
+    if expand_banks and budget and budget.before['pin_edge_links']:
+        from .network_routing import expand_pin_banks
+        bank = expand_pin_banks(expanded, movable, check_layout, intersects)
+        if bank:
+            drawing = bank.pop('projected')
+            bank['stages'] = ['pin_clearance']
+    quality = bank['quality'] if bank else budget.before if budget else None
+    page = expanded['page']['bounds']
+    selected = bank
+    if (budget and movable and (quality['crossings'] >= 3 or quality.get('crowded_length',0) >= 90 or bank and quality['detour_ids'])
+            and page['right']-page['left'] <= 9000 and page['bottom']-page['top'] <= 9000):
+        from .global_layout import search
+        if budget.expired() and bank:
+            bank['deferred_global'] = True
+        elif not budget.expired():
+            # Synthetic tap handles only exist inside the split-wire batch.
+            native_ids = {w['id'] for w in state['wires']}
+            fixed = {w['id'] for w in drawing['wires']} - native_ids
+            global_plan = search(drawing, movable, budget, check_layout, intersects, orthogonal_path,
+                                 checked_layout_issues(drawing,check_layout,intersects) if bank else baseline_issues,
+                                 fixed_wires=fixed)
+            if global_plan:
+                selected = global_plan
+                if bank:
+                    for key in ('bank_edits','pin_banks','planned_native_junctions'):
+                        selected[key] = bank[key]
+                    selected['replaced_links'] = bank['replaced_links'] + len(selected['routes'])
+                    selected['stages'].insert(0,'pin_clearance')
+    if selected:
+        budget.projection = selected.pop('projected', drawing)
+        metrics = compare_placements(expanded, [], intersects, orthogonal_path)['baseline']
+        name = selected['name']
+        return dict(baseline=metrics, candidates=[selected], ranked=[name], recommended=name, page=page),sheet_edit
+    if budget and not baseline_issues and not any(
+            budget.before[k] for k in ('crossings', 'bends', 'long_supply_ids', 'bank_irregularity')):
+        metrics = compare_placements(expanded, [], intersects, orthogonal_path)['baseline']
+        if not any(metrics[k] for k in PLACEMENT_METRICS[:-1]):
+            budget.reason = 'clean_layout'
+            return dict(baseline=metrics, candidates=[], ranked=[], recommended=None,
+                        page=expanded['page']['bounds']), sheet_edit
+    if budget:
+        # Leave room for whole-sheet and local alternatives even with many rail symbols.
+        power = [p for p in proposals if p['name'] in trials][:2]
+        global_trials = [p for p in proposals if p['name'].startswith(('align_blocks','respace_blocks'))]
+        first = [*power, *global_trials[:1]]
+        from .layout_search import placement_order
+        ordered = placement_order(expanded, proposals)
+        first = list({p['name']:p for p in [*ordered[:5], *first, *proposals[:1]]}.values())
+        proposals = [*first, *gate_trials(expanded, movable), *(p for p in ordered if p not in first)]
+        for proposal in proposals:
+            proposal['priority_routing'] = True
+    compared = compare_placements(expanded, proposals, intersects, orthogonal_path, budget=budget,
+                                  fraction=.42 if budget else .72)
     baseline = compared['baseline']
     candidates = compared['candidates']
     original_paths = {wire['id']: wire['points'] for wire in state['wires']}
@@ -314,7 +369,7 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
             return
         candidate['routes'] = [route for route in candidate['routes']
                                if route['points'] != original_paths[route['wire_id']]]
-        drawing = preview_route_state(expanded, candidate['moves'], candidate.get('junction_moves', {}),
+        drawing = preview_route_state(orient(expanded, candidate.get('transforms')), candidate['moves'], candidate.get('junction_moves', {}),
                                       candidate['routes'])
         candidate['quality'] = route_cost(drawing)
         introduced = checked_layout_issues(drawing, check_layout, intersects) - baseline_issues
@@ -337,12 +392,25 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                     baseline['point_contacts'] - metrics['point_contacts'] > metrics['bends'] - baseline['bends']
                     and metrics['bends'] <= baseline['bends'] + 2))
                 and rank(metrics) < rank(baseline))
-    improved = [c for c in candidates if improves(c)]
+    # Try topology-preserving compression before the much more expensive joint search.
+    # Preserve four grid steps between existing tracks and labels.
+    if budget:
+        for i, compact in enumerate(compact_corridors(expanded, movable, margin=36), 1):
+            if budget.expired(.85):
+                break
+            drawing = preview_route_state(expanded, **compact)
+            metrics = compare_placements(drawing, [], intersects, orthogonal_path)['baseline']
+            item = dict(name=f'compact_strip:{i}', **compact, metrics=metrics)
+            inspect_candidate(item)
+            candidates.append(item)
+    improved = [c for c in candidates if improves(c) and not c.get('transforms')]
     # Reroute the combined placement again. Appending two independent lists of route
     # edits could cause both blocks to use the same clear corridor.
     distinct_blocks = []
     used_objects = set()
     for candidate in sorted(improved, key=lambda c: rank(c['metrics'])):
+        if candidate['name'].startswith('compact_strip:'):
+            continue
         moves = {**candidate['moves'], **candidate.get('junction_moves', {})}
         if moves and used_objects.isdisjoint(moves):
             distinct_blocks.append((candidate['name'], moves))
@@ -353,8 +421,8 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                  'moves': {ref: offset for _, moves in group for ref, offset in moves.items()},
                  'sheet_routing': True}
                 for size in range(2, len(distinct_blocks) + 1) for group in combinations(distinct_blocks, size)]
-    if combined:
-        for candidate in compare_placements(expanded, combined, intersects, orthogonal_path)['candidates']:
+    if combined and (not budget or not budget.expired(.65)):
+        for candidate in compare_placements(expanded, combined, intersects, orthogonal_path, budget=budget, fraction=.65)['candidates']:
             inspect_candidate(candidate)
             candidates.append(candidate)
             if improves(candidate):
@@ -364,12 +432,19 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
     # strongest placements. Competing wires get new spatial options together.
     seeds = [{'name': 'current', 'moves': {}, 'routes': [], 'metrics': baseline}]
     seeds += sorted(improved, key=lambda candidate: rank(candidate['metrics']))[:2]
+    stagnant_windows = 0
     for seed in seeds:
+        if budget and budget.expired():
+            break
         name = seed['name'] + ' + shared_channels'
         moves, junctions = seed['moves'], seed.get('junction_moves', {})
         routes = {r['wire_id']: r for r in seed['routes']}
         projected = preview_route_state(expanded, moves, junctions, routes.values())
         for window in routing_neighborhoods(projected, blocks):
+            if budget and budget.expired(.8):
+                break
+            if budget:
+                budget.windows += 1
             choices = plan_local_routing(projected, intersects, window,
                                          extra_routes=shared_channel_options(projected, window),
                                          preserve_pin_clearance=True)['alternatives']
@@ -387,10 +462,18 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                 if not improves(candidate):
                     continue
                 seed, projected, routes = candidate, proposed, proposed_routes
+                stagnant_windows = 0
                 break
+            else:
+                stagnant_windows += 1
+                if budget and stagnant_windows >= 3:
+                    budget.plateaus += 1
+                    break
         if seed['name'].endswith(' + shared_channels'):
             candidates.append(seed)
             improved.append(seed)
+        if budget and stagnant_windows >= 3:
+            break
 
     # Compress a genuinely empty corridor once, instead of incrementally
     # moving neighboring blocks and making the router rebuild the same bus.
@@ -399,6 +482,8 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
     projected = preview_route_state(expanded, moves, junctions, seed['routes'])
     movable_refs = {ref for refs in blocks.values() for ref in refs} - set(fixed_refs)
     for index, compact in enumerate(compact_corridors(projected, movable_refs), 1):
+        if budget and budget.expired():
+            break
         planned = compose_sheet_edits(seed, compact)
         drawing = preview_route_state(expanded, planned['moves'], planned['junction_moves'], planned['routes'])
         metrics = compare_placements(drawing, [], intersects, orthogonal_path)['baseline']
@@ -412,11 +497,13 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
         seed = min(improved, key=lambda c: rank(c['metrics']))
         name = seed['name'] + ' + tighten_spacing'
         for _ in range(2):
+            if budget and budget.expired():
+                break
             projected = preview_route_state(expanded, seed['moves'], seed.get('junction_moves', {}), seed['routes'])
             trials = spacing_trials(projected, blocks, fixed_refs)
             if not trials:
                 break
-            closer = compare_placements(projected, trials, intersects, orthogonal_path)['candidates']
+            closer = compare_placements(projected, trials, intersects, orthogonal_path, budget=budget)['candidates']
             options, compatible = [], {}
             for trial in closer:
                 if 'metrics' not in trial:
@@ -432,7 +519,7 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
                     offsets = {**trial['moves'], **trial.get('junction_moves', {})}
                     if offsets.keys().isdisjoint(compatible):
                         compatible.update(offsets)
-            if len(options) >= 2 and compatible:
+            if len(options) >= 2 and compatible and (not budget or not budget.expired()):
                 draft = {'name': name, 'moves': compatible, 'sheet_routing': True}
                 joint, = compare_placements(projected, [draft], intersects, orthogonal_path)['candidates']
                 if 'metrics' in joint and all(joint['metrics'][key] <= seed['metrics'][key]
@@ -449,11 +536,15 @@ def plan_sheet_layout(state, blocks, fixed_refs, canvas, intersects, orthogonal_
         if seed['name'] == name:
             candidates.append(seed)
             improved.append(seed)
-    original_cost = route_cost(state)['cost']
-    ranked = sorted((c for c in improved if rank(c['metrics'])[:5] < rank(baseline)[:5]
-                     or c['quality']['cost'] <= original_cost),
+    improved.extend(c for c in candidates if c.get('transforms') and improves(c))
+    original_cost = budget.before['cost'] if budget else route_cost(state)['cost']
+    ranked = sorted((c for c in improved if c['quality']['cost'] <= original_cost
+                     or c['metrics']['distinct_overlap'] < baseline['distinct_overlap']
+                     or c['metrics']['body_clearance_contacts'] < baseline['body_clearance_contacts']),
                     key=lambda c: (rank(c['metrics'])[:5], c['quality']['cost'], rank(c['metrics']), len(c['moves'])))
     best = ranked[0] if ranked else None
-    return {'baseline': baseline, 'recommended': best['name'] if best else None,
+    issues = sorted({issue[0] for issue in baseline_issues})
+    return {**({'existing_layout_issues': issues} if issues else {}),
+            'baseline': baseline, 'recommended': best['name'] if best else None,
             'ranked': [candidate['name'] for candidate in ranked],
             'candidates': candidates, 'page': expanded['page']['bounds']}, sheet_edit

@@ -9,6 +9,7 @@ from ctypes import wintypes
 from functools import cache
 from pathlib import Path
 import re
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import Literal
 
@@ -16,6 +17,12 @@ from typing import Literal
 NATIVE_VERSION = "0.5.2"
 INTERACT_SHA256 = "68a99100ed189486f72fbe06c9aa92ab21b20f8ce0d72d3c51b9aa2093fca3f6"
 SIM_SERVER = re.compile(r'(?:^|\s)"?/simserver(?=[:\s"]|$)', re.IGNORECASE)
+
+
+def layout_token(plan_id):
+    """Ignore only copy/paste whitespace. Never infer missing token characters."""
+    key = ''.join(plan_id.split())
+    return key, re.fullmatch(r'auto:([a-f0-9]{32}):([a-f0-9]{64}):[a-f0-9]{32}', key)
 
 
 def open_with_output(open_document, output_path, managed_copies):
@@ -31,6 +38,28 @@ def open_with_output(open_document, output_path, managed_copies):
         raise
     managed_copies.add(path)
     return {**result, "temporary_working_copy": str(path)}
+
+
+def save_comparison(host, output_path, overwrite, allow_off_page, verify):
+    """Native Save As changes the window path, even when the host retains the scratch path."""
+    original = host.working
+    if not host.isolated or not original:
+        return host.save_copy(output_path, overwrite, allow_off_page, verify)
+    projects = host.call('projects')['projects']
+    current = next((p for p in projects if p['selected']), None)
+    if not current or Path(current['path']).resolve() != original:
+        raise ValueError('Active project does not match the comparison copy')
+    try:
+        return host.save_copy(output_path, overwrite, allow_off_page, verify)
+    finally:
+        active = next((p for p in host.call('projects')['projects'] if p['selected']), None)
+        if not active or active['id'] != current['id']:
+            raise RuntimeError('Project selection changed during save. Inspect open projects before closing.')
+        if Path(active['path']).resolve() != original:
+            if (Path(active['path']).resolve() != Path(output_path).resolve() or
+                    not host.call('setProjectPath', {'path':str(original)}) or
+                    Path(host.call('inspect')['projectPath']).resolve() != original):
+                raise RuntimeError('Unable to restore the working path. Inspect open projects before closing.')
 
 
 def discard_managed_copy(path, managed_copies):
@@ -166,7 +195,7 @@ def blocking_editor_dialog(pid):
     return title
 
 
-def guard_editor_tool_calls(host, call_tool, *, poll_interval=0.25):
+def guard_editor_tool_calls(host, call_tool, *, poll_interval=0.25, managed=None):
     """Report modal dialogs without cancelling a dispatched Native operation."""
     from mcp.types import CallToolResult, TextContent
 
@@ -207,11 +236,25 @@ def guard_editor_tool_calls(host, call_tool, *, poll_interval=0.25):
         task = pending = asyncio.create_task(call_tool(name, arguments, context), name=name)
         # The caller may already have received a modal error when the operation settles.
         task.add_done_callback(lambda finished: finished.exception() if not finished.cancelled() else None)
+        declined = False
         while not (await asyncio.wait({task}, timeout=poll_interval))[0]:
             title = dialog()
             if title is not None:
+                if managed and host.owned and host.working in managed and name=='native_build_circuit':
+                    from multisim_unified_mcp.instrument_panel import SWITCH_DIALOG
+                    if title in SWITCH_DIALOG:
+                        continue
+                if managed and host.owned and host.working in managed and name in ('native_run_analysis','native_measure_oscillation') and not declined:
+                    from multisim_unified_mcp.instrument_panel import decline_convergence
+                    if decline_convergence(host.process.pid,title):
+                        declined = True
+                        continue
                 return blocked(name, title, True)
-        return task.result()
+        result = task.result()
+        if declined:
+            return CallToolResult(is_error=True, content=[TextContent(type='text',
+                text=f'Convergence failed. Declined automatic changes. Check ground and DC paths. Pre-analysis checkpoint: {host.analysis_path}')])
+        return result
 
     return guarded
 
@@ -361,32 +404,46 @@ def ensure_scratch_stopped(host, managed):
 def protected_analysis(host, run, *args, **kwargs):
     """Recover only a crashed, gateway-owned scratch editor. Never replay an analysis."""
     with host.lock:
-        if not (host.owned and host.isolated and host.agent and host.process
+        if not (host.owned and (host.isolated or getattr(host,"managed_analysis",False)) and host.agent and host.process
                 and host.process.poll() is None) or kwargs.get('save_to_source'):
             return run(*args, **kwargs)
         checkpoint = host.checkpoint()
+        host.analysis_path = checkpoint["path"]
         try:
             return run(*args, **kwargs)
         except RuntimeError as failure:
-            if 'script has been destroyed' in str(failure) and host.process:
-                import time
-                for _ in range(20):
-                    if host.process.poll() is not None:
-                        break
-                    time.sleep(.1)
-            if not host.process or host.process.poll() is None:
+            if 'script has been destroyed' in str(failure):
+                # The RPC script can disappear before Windows reports process exit.
+                # Never query that script or close an editor whose exit is unconfirmed.
+                if host.process is None:
+                    raise RuntimeError(
+                        f"{failure}. Editor unavailable. Checkpoint: {checkpoint['path']}"
+                    ) from failure
+                try:
+                    host.process.wait(timeout=10)
+                except TimeoutExpired:
+                    raise RuntimeError(
+                        f"{failure}. Editor exit not confirmed. Checkpoint: {checkpoint['path']}"
+                    ) from failure
+            elif not host.process or host.process.poll() is None:
                 from multisim_unified_mcp.lab_tools import output_warnings
                 try:
                     warnings = output_warnings(host.call('circuitState'))
                 except RuntimeError:
                     raise failure
-                if warnings:
-                    raise RuntimeError(f'{failure}. Check DC return paths: {warnings}') from failure
-                raise
+                # A completed numerical command may leave the editor in a phantom
+                # F5 session. Do not interrupt a real F5 run or any other document.
+                failed_numeric = ('Native analysis failed at analysis' in str(failure)
+                                  and host.numeric_session_used and host.managed_analysis
+                                  and host.interactive_status()['state_name'] not in ('stopped','unprepared'))
+                if not failed_numeric or len(host.call('projects')['projects'])!=1:
+                    hint = f' Check DC return paths: {warnings}.' if warnings else ''
+                    raise RuntimeError(f"{failure}.{hint} Checkpoint: {checkpoint['path']}") from failure
             path = checkpoint['path']
             try:
                 host.close()
                 host.open_recovery(checkpoint, checkpoint['document'])
+                host.numeric_session_used = False
                 host.handle_generation += 1
             except Exception as recovery_error:
                 raise RuntimeError(f'{failure}. Recovery failed: {recovery_error}. Checkpoint: {path}') from failure
@@ -400,11 +457,23 @@ def main() -> None:
     from multisim_native_mcp import bridge, server, service
     from multisim_unified_mcp.layout_workflow import (
         apply_reviewed_layout, layout_identity, placement_operations, register_layout_plan,
-        preview_wire_replacements,
+        preview_wire_replacements, local_change_ok,
     )
 
+    from uuid import uuid4
+    from multisim_unified_mcp.layout_workflow import review_digest
+    session_id = uuid4().hex
     layout_plans = {}
     managed_copies = set()
+    new_designs = set()
+    saved_drafts = set()
+    stages = {}
+
+    def stage(label):
+        host = server.host
+        path = host.checkpoint()['path']
+        stages.setdefault(host.working,{})[label] = path
+        return path
 
     if __version__ != NATIVE_VERSION:
         raise RuntimeError(f"The native worker requires multisim-native-mcp {NATIVE_VERSION}")
@@ -436,9 +505,18 @@ def main() -> None:
         except RuntimeError as error:
             # On some cold launches the x86 Frida agent exits before the
             # circuit is editable. Retry only the creation of an owned editor.
-            if isolated or _startup_attempt or str(error) != "Multisim exited during startup with code 3221225477":
+            if _startup_attempt or str(error) != "Multisim exited during startup with code 3221225477":
                 raise
-            opened = upstream_open(host, source_path, _startup_attempt=1)
+            if isolated:
+                from filecmp import cmp
+                copy = host.working
+                if (not output_path or host.process is not None or not host.owned or not copy
+                        or copy != Path(output_path).resolve() or not copy.is_file()
+                        or copy.samefile(source_path) or not cmp(copy,source_path,shallow=False)):
+                    raise
+                # The upstream copy constructor requires an unused target on retry.
+                copy.unlink()
+            opened = upstream_open(host, source_path, isolated, output_path, _startup_attempt=1)
         # The pinned backend hides its editor after startup. Windows may still
         # route .ms14 files to that editor, so show it without moving focus.
         show_owned_editor(host)
@@ -449,6 +527,7 @@ def main() -> None:
     upstream_analysis = server.host.run_analysis
 
     def run_analysis(*args, **kwargs):
+        server.host.managed_analysis = server.host.working in managed_copies or server.host.working in saved_drafts
         return protected_analysis(server.host, upstream_analysis, *args, **kwargs)
 
     server.host.run_analysis = run_analysis
@@ -467,6 +546,10 @@ def main() -> None:
     def editor_script():
         logic_profile_matches.cache_clear()
         source = reuse_editor_views(upstream_script())
+        dispatch = "op.operation==='move'?move(a):"
+        if source.count(dispatch) != 1:
+            raise RuntimeError('Unsupported native move dispatch')
+        source = source.replace(dispatch, "op.operation==='move'?(a.preserve_geometry===true?movePreservingGeometry(a):move(a)):")
         signature = 'function sheetDisplaySettings(args={}) {'
         if source.count(signature) != 1:
             raise RuntimeError('Unsupported native sheet display implementation')
@@ -509,6 +592,21 @@ def main() -> None:
             ))
         return result, state
 
+    upstream_batch = server.host.batch
+
+    def batch(operations,include_state=False,atomic=True):
+        host = server.host
+        with host.lock:
+            result = upstream_batch(operations,include_state,atomic)
+            if (host.working in managed_copies and host.working in new_designs and len(operations)>1
+                    and not getattr(host,'temporary_probes',False)):
+                try:
+                    result['stage_path'] = stage('batch')
+                except Exception as exc:
+                    result['stage_warning'] = f'Edits succeeded but checkpoint failed: {exc}'
+            return result
+
+    server.host.batch = batch
     server.server.remove_tool("native_open_copy")
     server.server.remove_tool("native_create_circuit")
     server.server.remove_tool("native_close_copy")
@@ -532,6 +630,9 @@ def main() -> None:
         host = server.host
         with host.lock:
             opened = open_with_output(lambda path: host.create(title, path), output_path, managed_copies)
+            if host.working in managed_copies:
+                new_designs.add(host.working)
+                opened['next_tool'] = 'native_build_circuit'
             if show_pins:
                 opened['pin_display'] = pin_display(host, True, True)
             return {**opened, "state": host.call("circuitState")}
@@ -539,13 +640,28 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_save_copy(output_path: str, overwrite: bool = False,
-                         allow_off_page: bool = False, verify: bool = True) -> dict:
+                         allow_off_page: bool = False, verify: bool = True, auto_layout: bool = True) -> dict:
         """Save to an explicit absolute .ms14 path while stopped. In direct mode the saved file becomes the active document and replaces a gateway-managed scratch file. Comparison mode keeps its working copy. Reopen verification is enabled by default."""
         host = server.host
         with host.lock:
             previous = host.working
-            result = host.save_copy(output_path, overwrite, allow_off_page, verify)
+            layout = None
+            if auto_layout and previous in new_designs and host.call('layoutState')['wires']:
+                ensure_scratch_stopped(host, True)
+                stage('before_layout')
+                preview = native_plan_sheet_layout()
+                if isinstance(preview,dict) and preview.get('plan_id'):
+                    layout = native_apply_layout_plan(preview['plan_id'])
+                    if not isinstance(layout,dict):
+                        return layout
+                else:
+                    layout = dict(applied=False,reason='No reviewed improvement')
+            result = save_comparison(host, output_path, overwrite, allow_off_page, verify)
+            new_designs.discard(previous)
+            if layout:
+                result['auto_layout'] = layout
             if previous in managed_copies and previous != host.working:
+                saved_drafts.add(host.working)
                 result["temporary_working_copy_removed"] = discard_managed_copy(previous, managed_copies)
             return result
 
@@ -556,7 +672,11 @@ def main() -> None:
         host = server.host
         with host.lock:
             if discard_copy_path is None:
-                return host.finish(save_changes)
+                keep = host.working
+                result = host.finish(save_changes)
+                managed_copies.discard(keep)  # Explicit close preserves files for handoff.
+                layout_plans.clear()
+                return result
             copy = Path(discard_copy_path)
             if (save_changes or not copy.is_absolute() or copy.suffix.lower() != '.ms14'
                     or host.working is None or copy.resolve() != host.working):
@@ -564,11 +684,12 @@ def main() -> None:
             if host.owned:
                 projects = host.call('projects')['projects']
                 if len(projects) != 1 or Path(projects[0]['path']).resolve() != copy.resolve():
-                    raise ValueError('The owned editor must contain only the working copy')
+                    raise ValueError('Expected only the active scratch document. Check native_list_projects for extra windows or a path change.')
             ensure_scratch_stopped(host, copy.resolve() in managed_copies)
             if not host.owned:
                 host.call('discardWorkingDocument', {'path': str(copy.resolve())})
             result = host.finish(False)
+            layout_plans.clear()
             return {**result, 'document_closed': True,
                     'temporary_working_copy_removed': discard_managed_copy(copy.resolve(), managed_copies)}
 
@@ -604,6 +725,8 @@ def main() -> None:
             for key in ("handles_invalidated", "handle_generation", "id_map", "unresolved_ids"):
                 if key in netlist:
                     state[key] = netlist[key]
+        if server.host.working in stages:
+            state['stage_paths'] = dict(stages[server.host.working])
         return state
 
     server.server.remove_tool("native_check_netlist")
@@ -620,8 +743,8 @@ def main() -> None:
 
     @server.server.tool()
     @server.checked
-    def native_check_layout() -> dict:
-        """Check endpoints, collisions, overlaps, tight parallel tracks and clusters of crossings. Single-pin alignment hints identify parts that can be moved to remove lead bends."""
+    def native_check_layout(review_image: bool = False) -> dict:
+        """Check endpoints, collisions, overlaps, tight parallel tracks and clusters of crossings. For delivery use review_image=true to inspect a native PNG together with blockers and quality. Single-pin alignment hints identify parts that can be moved to remove lead bends."""
         from multisim_native_mcp.layout import check_layout, intersects
         from multisim_unified_mcp.wiring import (
             crossing_cluster_issues, label_move_hints, pin_alignment_hints, repeated_crossing_issues, wire_body_clearance_issues,
@@ -651,6 +774,21 @@ def main() -> None:
         )
         single_pin = {part['id'] for part in data['components'] if len(part['pins']) == 1 and not part.get('power_symbol')}
         result['pin_alignment_hints'] = pin_alignment_hints({**data, 'page': {'bounds': data['page']}}, single_pin)
+        from multisim_unified_mcp.layout_workflow import checked_layout_issues, pin_approach_hints
+        checks = checked_layout_issues(data, check_layout, intersects)
+        hints = pin_approach_hints(data['wires'], checks)
+        if hints:
+            result['pin_approach_hints'] = hints[:5]
+        blockers = sorted(set(result['quality']['blockers']) | {issue[0] for issue in checks})
+        result['delivery'] = {'geometry_clear': not blockers, 'blockers': blockers,
+                              'visual_review_required': True}
+        from multisim_unified_mcp.layout_search import layout_review_action
+        result.update(layout_review_action(result,review_image))
+        if review_image:
+            preview = export_schematic_image(server.host.export_image, None, False, 96, 1., None,
+                                             True, 18, False, False)
+            preview.structured_content = result
+            return preview
         return result
 
     @server.server.tool()
@@ -676,9 +814,9 @@ def main() -> None:
                 plan = plan_network_trunk(state, next(iter(requested)), intersects)
                 operations = plan.pop('operations', [])
                 if apply and operations:
-                    before = server.host.call('circuitState')
+                    before = server.host.call('layoutState')
                     result = apply_reviewed_layout(
-                        server.host, (layout_identity(server.host, before), operations, terminal_groups(before['wires'])),
+                        server.host, (layout_identity(server.host, before), operations, terminal_groups(before['wires']), None),
                         check_layout, intersects, service.NativeEditError,
                     )
                     return {**plan, **result}
@@ -687,7 +825,7 @@ def main() -> None:
             applied = bool(apply and operations)
             if applied:
                 server.host.edit_sequence([*operations, {"operation": "repair_wire_geometry"}], {})
-                after = server.host.call("circuitState")
+                after = server.host.call("layoutState")
                 if terminal_groups(state["wires"]) != terminal_groups(after["wires"]):
                     recovery = server.host.history("undo")
                     raise service.NativeEditError("Branch edit changed native terminal groups and was undone", recovery)
@@ -722,10 +860,47 @@ def main() -> None:
                 operations = [{"operation":"move_junction", "arguments": move} for move in plan["junction_moves"]]
                 operations.extend({"operation":"route_wire", "arguments": route} for route in plan["routes"])
             host.edit_sequence([*operations, {"operation":"repair_wire_geometry"}], {})
-            if terminal_groups(state["wires"]) != terminal_groups(host.call("circuitState")["wires"]):
+            if terminal_groups(state["wires"]) != terminal_groups(host.call("layoutState")["wires"]):
                 recovery = host.history("undo")
                 raise service.NativeEditError("Trunk edit changed native terminal groups and was undone", recovery)
             return {**plan, "applied": True}
+
+    def local_preview_ok(state, routes, moves=None, junctions=None):
+        from multisim_native_mcp.layout import check_layout, intersects
+        from multisim_unified_mcp.wiring import preview_route_state
+        after = preview_route_state(state, moves or {}, junctions or {}, routes)
+        return local_change_ok(state, after, check_layout, intersects)
+
+    server.server.remove_tool("native_auto_route_wire")
+
+    @server.server.tool()
+    @server.checked
+    def native_auto_route_wire(wire_id: str, clearance: int = 9,
+                               engine: Literal['native','obstacle'] = 'native') -> dict:
+        """Repair one remaining detour. Keep the original if a reroute harms whole-sheet readability. Prefer native_plan_sheet_layout for multiple wires."""
+        from multisim_native_mcp.layout import check_layout, intersects
+        host = server.host
+        with host.lock:
+            state = host.call('layoutState')
+            if engine == 'obstacle':
+                plan = server.native_plan_wire_route(wire_id, clearance)
+                if not local_preview_ok(state, [dict(wire_id=wire_id, points=plan['points'])]):
+                    return dict(applied=False, reason='keep_existing_route', next_action='review_image')
+                wire = host.edit('route', {'id':wire_id, 'points':plan['points']})
+                result = {**plan, 'wire':wire, 'routing_engine':engine}
+            else:
+                result = host.edit('autoWire', {'id':wire_id})
+            try:
+                after = host.call('layoutState')
+                if state['wires'] == after['wires']:
+                    return dict(applied=False, reason='unchanged', next_action='review_image')
+                if local_change_ok(state, after, check_layout, intersects):
+                    return {**result, 'applied':True, 'next_action':'review_image'}
+            except Exception as exc:
+                raise service.NativeEditError(str(exc), host.history('undo')) from exc
+            restored = host.history('undo')
+            return dict(applied=False, reason='restored_original_route', handles_invalidated=True,
+                        handle_generation=restored['handle_generation'], next_action='refresh_state')
 
     @server.server.tool()
     @server.checked
@@ -736,7 +911,7 @@ def main() -> None:
         from multisim_unified_mcp.wiring import pin_alignment_hints, plan_shorter_wires
 
         with server.host.lock:
-            state = server.host.call("circuitState")
+            state = server.host.call("layoutState")
             requested = None if wire_ids is None else set(wire_ids)
             if requested is not None:
                 missing = requested - {wire["id"] for wire in state["wires"]}
@@ -755,6 +930,9 @@ def main() -> None:
                         continue
                     extra_routes[wire["id"]] = [[(point["x"], point["y"]) for point in points]]
             changes = plan_shorter_wires(state, intersects, requested, extra_routes)
+            if changes and not local_preview_ok(state, changes):
+                return dict(applied=False, changes=[], bends_removed=0, reason='keep_existing_routes',
+                            next_action='review_image')
             placement = pin_alignment_hints(state, set(placement_refs)) if placement_refs else None
             applied = bool(apply and changes)
             if applied:
@@ -781,7 +959,7 @@ def main() -> None:
             raise ValueError("Select wire_ids or component_refs")
         host = server.host
         with host.lock:
-            state = host.call("circuitState")
+            state = host.call("layoutState")
             if component_refs:
                 requested = set(component_refs)
                 unknown = requested - {part['ref'] for part in state['components']}
@@ -791,6 +969,9 @@ def main() -> None:
                     wire[key].get('ref') in requested for key in ('source', 'target'))}
             else:
                 selected = set(wire_ids or ())
+            if len(selected) > 16:
+                return dict(applied=False, alternatives=[], reason='scope_exceeds_16_wires',
+                            next_action='global_layout', next_tool='native_plan_sheet_layout')
             if include_neighbors and 0 < len(selected) < 16:
                 selected |= competing_wires(state, selected)
             if include_neighbors and 1 <= len(selected) <= 16 and selected <= {w['id'] for w in state['wires']}:
@@ -807,11 +988,15 @@ def main() -> None:
                                                 preserve_parallel_spacing=True)
             if include_neighbors:
                 result['selected_wire_ids'] = sorted(selected)
-            if not apply or not result['alternatives']:
+            result['alternatives'] = [item for item in result['alternatives']
+                                      if local_preview_ok(state, item['changes'])]
+            if not result['alternatives']:
+                return {**result, 'applied':False, 'reason':'keep_existing_routes', 'next_action':'review_image'}
+            if not apply:
                 return {**result, 'applied': False}
             host.batch([{'operation':'route_wire', 'arguments':change}
                         for change in result['alternatives'][0]['changes']], atomic=True)
-            if terminal_groups(state['wires']) != terminal_groups(host.call('circuitState')['wires']):
+            if terminal_groups(state['wires']) != terminal_groups(host.call('layoutState')['wires']):
                 recovery = host.history('undo')
                 raise service.NativeEditError('Local routing changed native terminal groups and was undone', recovery)
             return {**result, 'applied': True}
@@ -827,7 +1012,7 @@ def main() -> None:
 
         host = server.host
         with host.lock:
-            state = host.call('circuitState')
+            state = host.call('layoutState')
             ordered = plan_ordered_wiring(state,pairs,intersects,reserved_columns or ())
             if 'reason' in ordered:
                 return ordered
@@ -846,17 +1031,39 @@ def main() -> None:
     @server.server.tool()
     @server.checked
     def native_apply_layout_plan(plan_id: str, image_prefix: str | None = None,
-                                 region: dict[str,int] | None = None) -> dict:
-        """Apply a reviewed wiring or placement plan as one undoable edit. Reject a stale document. Undo if terminal groups or layout checks fail. An absolute image_prefix exports before/after PNGs with the same region and scale. Does not save the circuit."""
+                                 region: dict[str,int] | None = None,
+                                 recover_source_path: str | None = None) -> dict:
+        """Apply one reviewed plan in its original session. After disconnect retry with the original plan_id and recover_source_path pointing to the same original in an empty session. Recoverable auto plans are regenerated and must match exactly. Review any replacement preview. An absolute image_prefix exports before/after PNGs. Does not save."""
         from multisim_native_mcp.layout import check_layout, intersects
 
         host = server.host
         with host.lock:
+            recovered = False
+            reopened = {}
+            plan_id, token = layout_token(plan_id)
             if plan_id not in layout_plans:
-                raise ValueError('Unknown or already applied layout plan. Generate a fresh preview.')
+                if not token or token[1] == session_id:
+                    raise ValueError('Unknown, expired or consumed plan. Preview again in this same session.')
+                if recover_source_path and not host.agent:
+                    opened = native_open_copy(source_path=recover_source_path)
+                    reopened['temporary_working_copy'] = opened['temporary_working_copy']
+                if not host.agent or host.working not in managed_copies or not host.isolated:
+                    return dict(applied=False, reason='session_ended', next_action='reopen_original',
+                                next_tool='native_open_copy')
+                if recover_source_path and (not host.source or Path(recover_source_path).resolve()!=Path(host.source).resolve()):
+                    raise ValueError('Different source is active. No documents were switched or edited.')
+                preview = native_plan_sheet_layout()
+                fresh = preview.get('plan_id','')
+                if not fresh.startswith(f'auto:{session_id}:{token[2]}:'):
+                    return {**preview, **reopened, 'applied':False, 'recovery':'preview_changed'}
+                plan_id = fresh
+                recovered = True
             result = apply_reviewed_layout(host,layout_plans[plan_id],check_layout,intersects,
                                            service.NativeEditError,image_prefix,region)
             layout_plans.pop(plan_id)
+            new_designs.discard(host.working)
+            if recovered:
+                result.update(reopened, recovered=True)
             return result
 
     @server.server.tool()
@@ -873,7 +1080,7 @@ def main() -> None:
 
         host = server.host
         with host.lock:
-            original = host.call('circuitState')
+            original = host.call('layoutState')
             state, component_ids = sheet_unit_references(original)
             inferred = movable_refs is None
             if inferred:
@@ -887,6 +1094,14 @@ def main() -> None:
                 raise ValueError('Use fixed_refs when inferring movable parts from wire_ids')
             result = plan_local_placement(state,intersects,orthogonal_path,movable_refs,movable_junction_ids or (),
                                           wire_ids or (),candidates,check_layout=check_layout)
+            for item in [result['fixed'], *result['candidates']]:
+                if 'routes' in item and not local_preview_ok(state, item['routes'], item.get('moves'),
+                                                             item.get('junction_moves')):
+                    item.pop('routes')
+                    item.pop('metrics', None)
+                    item['reason'] = 'keep_existing_routes'
+                    if item.get('name') == result.get('recommended'):
+                        result['recommended'] = None
             if inferred:
                 result.update(movable_refs=movable_refs, movable_junction_ids=movable_junction_ids)
                 rank_crossing_placements(state, result)
@@ -907,8 +1122,11 @@ def main() -> None:
                                  planned_nets: dict[str, list[tuple[str, str]]] | None = None,
                                  wire_planned_nets: bool = False,
                                  replace_wire_ids: list[str] | None = None,
-                                 auto_canvas: bool = True, optimize_power: bool = True) -> dict:
-        """Preview placement and wiring on a working copy. Auto-grow to a standard page and compare shorter local supply leads unless disabled. Explicit canvas and fixed_refs take precedence. Pass planned_nets as {name: [[ref, pin], ...]} with the driving pin first. To change existing logic, also pass wire_planned_nets=true and the current IDs of obsolete wires in replace_wire_ids. Review the projected layout before applying. Planned pins must be free after removing the selected wires. List wires only because Multisim cleans up orphaned junctions. Unlisted wires remain connected. Use planning_ref from native_pin_table and fixed_refs to lock parts."""
+                                 auto_canvas: bool = True, optimize_power: bool = True,
+                                 mode: Literal['auto', 'fast', 'balanced', 'quality'] = 'auto',
+                                 budget_ms: int | None = None, include_details: bool = False,
+                                 preview_image: bool = False) -> dict:
+        """Adaptive pin clearance, global placement and local rerouting. Apply plan_id before disconnecting. Only reopen_same_source plans support recovery. Omit budget_ms for automatic timing. Geometry is [before, projected]. include_details=true returns candidates and paths. budget_ms=25..30000 is a soft limit. Use native_pin_table planning_ref. For new wiring pass planned_nets={name: [[ref,pin], ...]} driver first and wire_planned_nets=true. For rewiring also pass replace_wire_ids of obsolete wires only. Pins must then be free."""
         from multisim_native_mcp.layout import check_layout, intersects, orthogonal_path
         from multisim_unified_mcp.network_routing import planned_network_operations
         from multisim_unified_mcp.prewire_layout import plan_unwired_sheet
@@ -923,7 +1141,11 @@ def main() -> None:
                 raise ValueError('wire_planned_nets requires planned_nets')
             if replace_wire_ids and not wire_planned_nets:
                 raise ValueError('replace_wire_ids requires planned_nets and wire_planned_nets=true')
-            original = host.call('circuitState')
+            recoverable = (host.isolated and host.working in managed_copies and host.source
+                           and not host.undo_stack and blocks is None and not fixed_refs and canvas is None
+                           and auto_canvas and optimize_power and budget_ms is None
+                           and planned_nets is None and not supply_load_pins)
+            original = host.call('layoutState')
             state, component_ids = sheet_unit_references(original)
             removals = []
             if replace_wire_ids:
@@ -934,6 +1156,12 @@ def main() -> None:
                 if any(sizing['shift_required']):
                     raise ValueError(f"Move left/top overflow onto the sheet first: {sizing['shift_required']}")
                 canvas = tuple(sizing['canvas'])
+            # Keep explicit constraints across pin clearance. Re-infer only automatic blocks.
+            replan = {key: value for key, value in (
+                ('blocks', blocks), ('fixed_refs', fixed_refs), ('budget_ms', budget_ms),
+                ('auto_canvas', False if not auto_canvas else None),
+                ('optimize_power', False if not optimize_power else None),
+            ) if value is not None}
             inferred = blocks is None
             if inferred:
                 blocks, power_refs = infer_layout_blocks(state)
@@ -945,6 +1173,14 @@ def main() -> None:
             elif not optimize_power:
                 _, power_refs = infer_layout_blocks(state)
                 fixed_refs = sorted(set(fixed_refs or ()) | set(power_refs))
+            from multisim_unified_mcp.layout_search import (
+                SearchBudget, after_sheet_apply, concise_plan, orient, sheet_feedback,
+            )
+            budget = SearchBudget(mode, budget_ms, state, planned_nets)
+            if (planned_nets is None and not supply_load_pins
+                    and budget.before['pin_edge_links']):
+                named = set(host.call('namedWireIds')['ids'])
+                state = {**state, 'wires': [dict(w,user_named=w['id'] in named) for w in state['wires']]}
             if planned_nets is not None:
                 if supply_load_pins is not None:
                     raise ValueError('Use planned_nets for free pins and supply_load_pins for an existing rail')
@@ -953,10 +1189,11 @@ def main() -> None:
                 if (refs | set(fixed_refs or ())) - {part['ref'] for part in state['components']}:
                     raise ValueError('Use unambiguous component references from the active sheet')
                 result = plan_unwired_sheet(expanded, planned_nets, refs - set(fixed_refs or ()), intersects,
-                                            orthogonal_path, check_layout, blocks=blocks, replacing=bool(removals))
+                                            orthogonal_path, check_layout, blocks=blocks, replacing=bool(removals), budget=budget)
             else:
                 result, resize = plan_sheet_layout(state, blocks, fixed_refs or (), canvas, intersects,
-                                                   orthogonal_path, check_layout)
+                                                   orthogonal_path, check_layout, budget=budget,
+                                                   expand_banks=not supply_load_pins)
             if resize and not result['ranked'] and not planned_nets and not supply_load_pins:
                 result['candidates'].append(dict(name='resize_only', moves={}, routes=[]))
                 result['ranked'].append('resize_only')
@@ -967,11 +1204,12 @@ def main() -> None:
             branch_state = sheet_unit_references(host.call('branchState'))[0] if supply_load_pins else None
             for name in result['ranked']:
                 candidate = candidates[name]
-                operations = [*removals, *placement_operations(state, candidate, component_ids)]
+                operations = [*removals, *placement_operations(state, candidate, component_ids),
+                              *candidate.pop('bank_edits', ())]
                 if resize:
                     operations.insert(0, resize)
                 if branch_state is not None:
-                    projected = preview_route_state(branch_state, candidate['moves'],
+                    projected = preview_route_state(orient(branch_state, candidate.get('transforms')), candidate['moves'],
                                                     candidate.get('junction_moves', {}), candidate['routes'])
                     supply = plan_parallel_trunk(projected, supply_load_pins, intersects, reuse_existing=True)
                     if 'reason' in supply:
@@ -981,7 +1219,7 @@ def main() -> None:
                     candidate['supply'] = supply
                 expected = terminal_groups(state['wires'])
                 if wire_planned_nets:
-                    projected = preview_route_state(expanded, candidate['moves'], {}, candidate['routes'])
+                    projected = preview_route_state(orient(expanded, candidate.get('transforms')), candidate['moves'], {}, candidate['routes'])
                     try:
                         wiring, new_groups = planned_network_operations(projected, candidate['planned_routes'])
                     except ValueError as exc:
@@ -991,12 +1229,42 @@ def main() -> None:
                     expected |= new_groups
                     candidate['planned_net_count'] = len(new_groups)
                     candidate['planned_native_junctions'] = sum(edit['operation'] == 'split_wire' for edit in wiring)
+                result['after_apply'] = after_sheet_apply(
+                    candidate, wire_planned_nets=wire_planned_nets,
+                    placement_only=planned_nets is not None and not wire_planned_nets)
+                if result['after_apply']['next_action'] == 'global_layout':
+                    result['after_apply']['next_arguments'] = replan
+                prefix = ''
+                if recoverable:
+                    digest = review_digest(host.source, host.source_hash, original, operations)
+                    prefix = f'auto:{session_id}:{digest}:'
                 candidate['plan_id'] = register_layout_plan(
-                    layout_plans, layout_identity(host, original), operations, expected)
+                    layout_plans, layout_identity(host, original), operations, expected, result['after_apply'],
+                    prefix=prefix)
+                result['plan_scope'] = 'reopen_same_source' if prefix else 'same_session'
+                if prefix:
+                    result['recover_source_path'] = str(host.source)
+                result['plan_id'] = candidate['plan_id']
                 result['recommended'] = name
                 break
             else:
                 result['recommended'] = None
+            result['search'] = budget.report()
+            if include_details:
+                result.update(sheet_feedback(result, wiring_requested=budget.new_nets or bool(supply_load_pins)))
+            else:
+                result = concise_plan(result, budget, supply_requested=bool(supply_load_pins))
+            if preview_image and result.get('plan_id'):
+                from multisim_unified_mcp.layout_preview import projected_image
+                if supply_load_pins:
+                    result['preview_unavailable'] = 'Supply trunk edits need native rendering'
+                    return result
+                view = budget.projection or preview_route_state(
+                    orient(state, candidate.get('transforms')), candidate['moves'],
+                    candidate.get('junction_moves', {}), candidate['routes'])
+                if wire_planned_nets:
+                    view = dict(view,wires=[*view['wires'],*candidate['planned_routes']])
+                return projected_image(view,original,result)
             return result
 
     @server.server.tool()
@@ -1030,6 +1298,31 @@ def main() -> None:
         if not lanes:
             result["reason"] = "No repeated three-way branches connecting two horizontal stages and vertical taps"
         return result
+
+    @server.server.tool()
+    @server.checked
+    def native_build_circuit(parts: list[dict], nets: dict[str,list[tuple[str,str]]]) -> dict:
+        """Build a blank native_create_circuit sheet. parts=[{ref,name,...place options}] without coordinates. nets={name:[[ref,pin],...]} driver first. 74LS00N A/B/Y auto-pack. Auto-assigns switch keys and checks pin groups."""
+        from multisim_unified_mcp.design_flow import build_design
+        host = server.host
+        with host.lock:
+            if not host.owned or host.working not in managed_copies:
+                raise ValueError('Start with native_create_circuit without output_path')
+            return build_design(host,parts,nets,native_plan_sheet_layout,native_apply_layout_plan,stage)
+
+    @server.server.tool()
+    @server.checked
+    def native_place_instrument(kind: Literal['XLV','XSC'], x: int, y: int) -> dict:
+        """Place the actual XLV speaker or XSC oscilloscope at sheet center coordinates x,y on a managed scratch copy. Returns reference and pins for wiring."""
+        from multisim_unified_mcp.instrument_panel import place_instrument
+        host = server.host
+        with host.lock:
+            if host.working not in managed_copies:
+                raise ValueError('Use a managed scratch copy')
+            require_native_profile(runtime_status)
+            result = place_instrument(host,kind,x,y)
+            result['stage_path'] = stage('instrument')
+            return result
 
     @server.server.tool()
     @server.checked
@@ -1083,8 +1376,18 @@ def main() -> None:
 
     from multisim_unified_mcp.lab_tools import install_lab_tools, pin_display
     install_lab_tools(server, require_logic_profile, layout_plans, layout_identity, register_layout_plan, managed_copies)
-    server.server.call_tool = guard_editor_tool_calls(server.host, server.server.call_tool)
-    server.main()
+    server.server.call_tool = guard_editor_tool_calls(server.host, server.server.call_tool, managed=managed_copies)
+    try:
+        server.main()
+    finally:
+        # The upstream server closes its editor on EOF. Only remove an abandoned
+        # managed duplicate if its bytes still match the original source.
+        host = server.host
+        if (host.owned and host.isolated and host.working in managed_copies and not host.process
+                and host.working.is_file() and host.source and host.source.is_file()):
+            from filecmp import cmp
+            if cmp(host.working, host.source, shallow=False):
+                discard_managed_copy(host.working, managed_copies)
 
 
 if __name__ == "__main__":

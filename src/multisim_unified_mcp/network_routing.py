@@ -222,3 +222,130 @@ def plan_network_trunk(state, wire_id, intersects):
             'crossings_removed': len(old_crossings) - crossings, 'trunk_points': points(normalized(trunk_path)),
             'branches': [{'ref': end.get('ref'), 'pin': end['pin'], 'points': points(path)}
                          for drops in by_tap.values() for end, path in drops], 'operations': operations}
+
+
+def pin_edge_links(state):
+    """Direct straps along the pin row leave no space to read pin numbers."""
+    bodies = {p['id']: p.get('body_bounds') for p in state['components'] if p.get('id')}
+    for w in state['wires']:
+        a, b = w['source'], w['target']
+        body = bodies.get(a.get('component_id'))
+        if not body or a.get('component_id') != b.get('component_id') or len(w['points']) != 2:
+            continue
+        side = pin_exit(a, body)
+        if (side and side == pin_exit(b, body) and xy(a) != xy(b)
+                and (a['x']-b['x'])*side[0] + (a['y']-b['y'])*side[1] == 0):
+            yield w, side
+
+
+def expand_pin_banks(state, allowed, check_layout, intersects):
+    """Take a feed out to a tapped spine instead of daisy-chaining adjacent pins."""
+    from .drawing_review import route_cost
+    from .layout_workflow import checked_layout_issues
+    from .wiring import terminal_groups
+    links = defaultdict(list)
+    incident = defaultdict(list)
+    for w in state['wires']:
+        for k in ('source','target'):
+            incident[w[k]['id']].append(w)
+    for w, side in pin_edge_links(state):
+        if w['source'].get('ref') in allowed:
+            for k in ('source','target'):
+                links[w[k]['id']].append((w,side))
+
+    drawing, edits, banks = state, [], []
+    if not links:
+        return None
+    issues = checked_layout_issues(state, check_layout, intersects)
+    quality = route_cost(state)
+    for root, edges in links.items():
+        if len(edges) != 1 or len(incident[root]) != 2:
+            continue
+        first, side = edges[0]
+        feed, = [w for w in incident[root] if w is not first]
+        port, other = ('target','source') if feed['target']['id'] == root else ('source','target')
+        pins, straps = [feed[port]], []
+        while True:
+            choices = [w for w, normal in links[pins[-1]['id']] if normal == side and w not in straps]
+            if len(choices) != 1:
+                break
+            w, = choices
+            straps.append(w)
+            pins.append(w['target'] if w['source']['id'] == pins[-1]['id'] else w['source'])
+        if (not straps or len(incident[pins[-1]['id']]) != 1 or
+                any(len(incident[p['id']]) != 2 for p in pins[1:-1]) or
+                any(w.get('user_named') for w in [feed,*straps])):
+            continue
+        path = normalized(map(xy,feed['points']))
+        if port == 'source':
+            path.reverse()
+        if len(path) < 2 or direction(path[-1],path[-2]) != side:
+            continue
+        length = score(path[-2:])[1]
+        if length < 18 or (length == 18 and len(path) == 2):
+            continue
+        tag = f"bank{len(banks)}"
+        if any(direction(xy(a), xy(b)) != direction(xy(pins[0]), xy(pins[1]))
+               for a,b in pairwise(pins)):
+            continue
+        # Allocate space per bank. Widen a lead only when that clears a conflict
+        # or reduces adjacent parallel runs without buying extra crossings.
+        best = None
+        for gap in (18,27,36,45):
+            if gap>length or (gap==length and (len(path)==2 or best is not None)):
+                break
+            taps = [dict(id=f'{tag}_{i}',x=p['x']+gap*side[0],y=p['y']+gap*side[1],
+                         component_id=None,ref=None,pin=None) for i,p in enumerate(pins)]
+            if any(t['x'] % 9 or t['y'] % 9 for t in taps):
+                continue
+            removed = {w['id'] for w in [feed,*straps]}
+            wires = [w for w in drawing['wires'] if w['id'] not in removed]
+            def add(a,b,route):
+                wires.append(dict(id=f'{tag}_wire{len(wires)}',source=a,target=b,points=points(normalized(route))))
+            # The native feeder exists before the split. Its far end can still be
+            # rerouted, provided we extend the path back to the original pin at apply.
+            wires.append(dict(id=feed['id'], source=feed[other], target=taps[0],
+                              points=points(normalized([*path[:-1],xy(taps[0])])),
+                              feed_pin=xy(pins[0]), feed_reversed=port=='source'))
+            for i in range(len(pins)-1):
+                add(taps[i],pins[i],[xy(taps[i]),xy(pins[i])])
+                if i:
+                    add(taps[i-1],taps[i],[xy(taps[i-1]),xy(taps[i])])
+            add(taps[-2],pins[-1],[xy(taps[-2]),xy(taps[-1]),xy(pins[-1])])
+            preview = {**drawing,'wires':wires}
+            new = route_cost(preview)
+            if new['crossings'] > quality['crossings'] or terminal_groups(wires) != terminal_groups(drawing['wires']):
+                continue
+            rank = (new['crossings'],new['short_leads'],new['crowded_length'],gap,new['cost'])
+            if best and rank >= best[0]:
+                continue
+            after = checked_layout_issues(preview,check_layout,intersects)
+            if after - issues:
+                continue
+            best = rank,taps,preview,after,new
+            if not new['crowded_length'] and not new['short_leads']:
+                break
+        if not best:
+            continue
+        _,taps,preview,after,new = best
+        def split(wid, i):
+            name = f'{tag}tap{i}'
+            edits.append(dict(operation='split_wire',bind=name,arguments=dict(
+                wire_id=wid,x=taps[i]['x'],y=taps[i]['y'])))
+            return {'junction_id':{'$ref':name+'.junction_id'}}
+        def terminal(pin):
+            return dict(component_ref=pin['component_id'],pin=pin['pin'])
+        edits.extend(dict(operation='delete_object',arguments=dict(object_id=w['id'])) for w in straps)
+        joint = split(feed['id'],0)
+        edits.append(connect(joint,terminal(pins[-1]),[xy(taps[0]),xy(taps[-1]),xy(pins[-1])],tag))
+        tail = {'$ref':tag+'.id'}
+        for i in range(1,len(pins)-1):
+            joint = split(tail,i)
+            tail = {'$ref':f'{tag}tap{i}.wire_ids.1'}
+            edits.append(connect(joint,terminal(pins[i]),[xy(taps[i]),xy(pins[i])]))
+        banks.append([p['ref']+'.'+p['pin'] for p in pins])
+        drawing,issues,quality = preview,after,new
+    if edits:
+        return dict(name='expand_pin_banks',moves={},routes=[],pin_banks=banks,quality=quality,
+                    bank_edits=edits, projected=drawing, planned_native_junctions=sum(len(p)-1 for p in banks),
+                    replaced_links=sum(len(p) for p in banks))

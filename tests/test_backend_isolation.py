@@ -25,7 +25,9 @@ async def fake_backend(role: str, stop_on_call: bool, omit: str, wait_for: str, 
 
     async def list_tools(_context, _params):
         return types.ListToolsResult(tools=[
-            types.Tool(name=name, input_schema={"type": "object"}) for name in names if name != omit
+            types.Tool(name=name, input_schema={"type": "object", "properties": {"mode": {"type":"string"},
+                       "budget_ms": {"type":"integer"}}} if name == "native_plan_sheet_layout" else {"type": "object"})
+            for name in names if name != omit
         ])
 
     async def call_tool(_context, params):
@@ -100,38 +102,31 @@ class BackendIsolationTest(unittest.IsolatedAsyncioTestCase):
     async def test_delivery_guidance_is_visible_to_tools_only_clients(self):
         async with gateway() as session:
             tools = {tool.name: tool for tool in (await session.list_tools()).tools}
-            for name in ("native_create_circuit", "native_open_copy", "native_save_copy",
-                         "native_save_source", "native_export_image", "native_apply_layout_plan"):
+            planner = tools["native_plan_sheet_layout"]
+            self.assertEqual(set(planner.input_schema["properties"]), {"budget_ms"})
+            for name in ("native_create_circuit", "native_open_copy"):
+                self.assertIn("one task-scoped temporary working copy", tools[name].description)
+            for hint in ("74LS74N", "74LS00N", "native_pin_table"):
+                self.assertIn(hint, tools["native_edit_batch"].description)
+            expected = {
+                "native_save_copy": "Verify the copy",
+                "native_save_source": "in-place authorization",
+                "native_export_image": "same scale",
+                "native_check_layout": "review_image=true",
+                "native_plan_sheet_layout": "fixed_refs",
+                "native_apply_layout_plan": "next_action",
+                "native_edit_batch": "package_ref",
+                "native_plan_local_routing": "include_neighbors=true",
+                "native_plan_local_placement": "crowded_crossing_region",
+                "native_check_netlist": "hidden supplies",
+            }
+            for name, hint in expected.items():
                 with self.subTest(tool=name):
                     description = tools[name].description
-                    self.assertIn("one task-scoped temporary working copy", description)
-                    self.assertIn("Keep that filename on later revisions", description)
-                    self.assertIn("remove task-owned temporary files", description)
-                    self.assertIn("restart Multisim before reopening the file", description)
-            self.assertIn("review the complete drawing", tools["native_check_layout"].description)
-            sheet_plan = tools["native_plan_sheet_layout"].description
-            self.assertIn("order inputs by destination pin", sheet_plan)
-            self.assertIn("Count the routes between blocks", sheet_plan)
-            self.assertIn("replace_wire_ids for the obsolete wires", sheet_plan)
-            batch = tools["native_edit_batch"].description
-            self.assertIn("can automatically remove their orphaned junctions", batch)
-            self.assertIn("may retain old bends", batch)
-            for name in ("native_plan_local_routing", "native_plan_local_placement", "native_compare_placements"):
-                with self.subTest(tool=name):
-                    self.assertIn("name the defect", tools[name].description)
-                    self.assertIn("compare fixed placement with a small component move", tools[name].description)
-                    self.assertIn("same region at the same scale", tools[name].description)
-                    self.assertIn("use more of the sheet", tools[name].description)
-                    self.assertIn("Keep the baseline", tools[name].description)
-            self.assertIn("include_neighbors=true", tools["native_plan_local_routing"].description)
-            self.assertIn("explicit alignment candidate", tools["native_plan_local_placement"].description)
-            self.assertIn("source order with destination pin order", tools["native_preview_ordered_wiring"].description)
-            self.assertIn("shared trunk", tools["native_simplify_branches"].description)
-            self.assertIn("visible junctions and the native electrical nets", tools["native_check_netlist"].description)
-            verification = tools["native_apply_layout_plan"].description
-            self.assertIn("check affected pin-to-net assignments", verification)
-            self.assertIn("analysis settings and measurement points", verification)
-            self.assertIn("missing evidence as unverified", verification)
+                    self.assertIn(hint, description)
+                    self.assertNotIn("temporary working copy", description)
+                    # Fake backends supply no descriptions, so this measures gateway additions only.
+                    self.assertLess(len(description), 260)
 
     async def test_gateway_preserves_inline_schematic_content(self):
         async with gateway() as session:

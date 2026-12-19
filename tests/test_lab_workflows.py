@@ -17,6 +17,18 @@ def wire(a, b):
     return dict(id=a['id']+b['id'], source=a, target=b, points=[a, b])
 
 
+class LibraryFeedbackTests(TestCase):
+    def test_instrument_and_dual_package(self):
+        from multisim_unified_mcp.lab_tools import library_feedback, ALIASES
+        empty = dict(query=ALIASES['喇叭'],results=[])
+        self.assertIn('cannot place',library_feedback(empty)['instrument_hint'])
+        for query in ('SPEAKER','74LS00N'):
+            match = dict(query=query,results=[{}])
+            self.assertEqual(library_feedback(match),match)
+        dual = dict(query='74ls74n',results=[{}])
+        self.assertIn('both flip-flops',library_feedback(dual)['package_hint'])
+
+
 class DrawingTests(TestCase):
     def setUp(self):
         self.page = dict(width=960, height=720, bounds=dict(left=0, top=0, right=960, bottom=720))
@@ -71,7 +83,10 @@ class DrawingTests(TestCase):
         parts = [dict(ref='U1', id=letter, labels=[dict(kind='reference',text='U1'+letter)],
                       pins=[dict(name='Y', physical_number=str(n))], stock_model='74LS00N')
                  for n, letter in [(3,'A'), (6,'B')]]
+        parts.append(dict(ref='U2',id='full',stock_model='74LS00N',
+                          pins=[dict(name=f'{n}Y') for n in range(1,5)]))
         table = package_table(dict(components=parts, wires=[]))
+        self.assertTrue(table['packages']['U2'][0]['all_gates_present'])
         self.assertEqual(table['suggested_ls00_groups'], [['U1A','U1B']])
         self.assertEqual(table['packages']['U1'][1]['visible'][0]['number'], '6')
 
@@ -122,6 +137,23 @@ class SignalTests(TestCase):
         self.assertFalse(result['passed'])
         host.control_interactive.assert_not_called()
 
+    def test_timeout_preserves_rows_but_never_passes(self):
+        from unittest.mock import patch
+        for times, count in [([0,11],0),([0,1,2,11],1)]:
+            host = Mock()
+            host.interactive_status.return_value = {'state_name':'stopped'}
+            host.control_interactive.return_value = dict(transition_confirmed=True)
+            host.call.side_effect = [dict(simulation_time_s=t, indicators=[dict(ref='X1',state=1)])
+                                     for t in (0,.5)]
+            with patch('multisim_unified_mcp.lab_tools.monotonic',side_effect=times):
+                result = sample_f5(host,['X1'],['1'],2,1,.5,.2,10,None)
+            self.assertFalse(result['passed'])
+            self.assertFalse(result['complete'])
+            self.assertEqual(len(result['rows']),count)
+            self.assertEqual(result['next_beat'],count+1)
+            self.assertEqual(result['last_simulation_time_s'],.5 if count else None)
+            host.control_interactive.assert_called_with('stop',10)
+
     def test_reset_restored_on_error(self):
         host = Mock()
         host.interactive_status.return_value = {'state_name':'stopped'}
@@ -146,6 +178,39 @@ class SignalTests(TestCase):
 
 
 class RecoveryTests(TestCase):
+    def test_destroyed_script_never_probes_live_editor(self):
+        from subprocess import TimeoutExpired
+        from threading import RLock
+        from multisim_unified_mcp.native_worker import protected_analysis
+
+        host = Mock(lock=RLock(), owned=True, isolated=True)
+        host.process.poll.return_value = None
+        host.process.wait.side_effect = TimeoutExpired('multisim', 10)
+        host.checkpoint.return_value = {'path': 'backup.ms14', 'document': {}}
+        run = Mock(side_effect=RuntimeError('script has been destroyed'))
+        with self.assertRaisesRegex(RuntimeError, 'script has been destroyed.*backup.ms14'):
+            protected_analysis(host, run)
+        run.assert_called_once()
+        host.call.assert_not_called()
+        host.close.assert_not_called()
+        host.open_recovery.assert_not_called()
+
+    def test_destroyed_script_waits_for_exit_before_recovery(self):
+        from threading import RLock
+        from multisim_unified_mcp.native_worker import protected_analysis
+
+        host = Mock(lock=RLock(), owned=True, isolated=True, handle_generation=1)
+        host.process.poll.side_effect = [None, 1]
+        host.process.wait.return_value = 1
+        host.checkpoint.return_value = {'path': 'backup.ms14', 'document': {}}
+        run = Mock(side_effect=RuntimeError('script has been destroyed'))
+        with self.assertRaisesRegex(RuntimeError, 'Reopened pre-analysis'):
+            protected_analysis(host, run)
+        host.process.wait.assert_called_once_with(timeout=10)
+        host.call.assert_not_called()
+        run.assert_called_once()
+        host.open_recovery.assert_called_once_with(host.checkpoint.return_value, {})
+
     def test_crash_reopens_once_without_retry(self):
         from threading import RLock
         from multisim_unified_mcp.native_worker import protected_analysis
@@ -289,3 +354,37 @@ class ProbeSweepTests(TestCase):
             server.codec.decode.assert_not_called()
             server.client.open_circuit.assert_not_called()
             server.client.disconnect.assert_not_called()
+
+
+class OscillatorTests(TestCase):
+    def test_spice_nodes_are_not_sheet_numbers(self):
+        from multisim_unified_mcp.lab_tools import spice_voltage
+        a, b = pin('U1','OUT',0,0), pin('C1','1',9,0)
+        state = dict(components=[dict(id='U1',ref='U1',pins=[a]),
+                                 dict(id='C1',ref='C1',pins=[b,pin('C1','2',18,0)])],
+                     wires=[wire(a,b)])
+        deck = 'cC1 5 0 1e-8\n.subckt test a b\ncC1 7 8 1e-6\n.ends'
+        self.assertEqual(spice_voltage(state,('U1','OUT'),deck),'V(5)')
+        with self.assertRaisesRegex(ValueError,'unique'):
+            spice_voltage(state,('U1','OUT'),'cC1 5 0 1e-8\ncC1 6 0 1e-7')
+        with self.assertRaisesRegex(ValueError,'unique'):
+            spice_voltage(state,('U1','OUT'),'xU1 1 2 3 4 model')
+
+    def test_disallow_unwired_taps_before_edit(self):
+        from multisim_unified_mcp.lab_tools import monitor_pins
+        host = Mock(owned=True)
+        host.interactive_status.return_value = dict(state_name='stopped')
+        host.call.side_effect = [dict(components=[dict(ref='A',id='a',pins=[dict(name='OUT',connections=0)])],
+                                      page=dict(width=960,height=720)),dict(projects=[{}])]
+        with self.assertRaisesRegex(ValueError,'unwired'):
+            monitor_pins(host,['A.OUT'],Mock())
+        host.batch.assert_not_called()
+
+    def test_changes_exclude_gaps(self):
+        from multisim_unified_mcp.lab_tools import sampled_changes
+        rows = [dict(internal=bits,valid=valid) for bits,valid in
+                [('00',True),('10',True),('11',False),('01',True),('?1',True)]]
+        out = sampled_changes(rows,['Q','EN'])
+        self.assertEqual(out['Q']['first_change_beats'],[2])
+        self.assertEqual(out['Q']['unknown'],2)
+        self.assertEqual(out['EN']['changes'],0)
