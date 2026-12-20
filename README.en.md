@@ -2,9 +2,15 @@
 
 [简体中文](README.md) · **English**
 
-An unofficial local MCP integration for NI Multisim, focused on helping AI assistants produce clean, readable schematic wiring. It supports native project editing, interactive simulation, and numerical analysis.
+**Give an AI assistant the connections. Let the planner place the parts and route the wires in Multisim.** Create an editable `.ms14` from parts and nets, or open an existing design, lock the parts you want to keep in place and tidy a crowded area.
 
-[Open the quick-start guide](QUICKSTART.md#english)
+[Multisim Native MCP](https://github.com/y-wi/multisim-native-mcp/tree/v0.5.2) provides native placement, wiring and simulation. [Multisim MCP](https://github.com/yxy050208/multisim-mcp/tree/v1.3.1) provides COM numerical analysis. This project builds on both with **automatic placement and routing across the entire schematic**. The planner compares component positions, selects routes, places junctions and checks connectivity after the edit.
+
+Consider a four-light sequencer with inputs A–D of a 74LS194 tied together. A vertical wire along the pin tips saves space but can obscure pin numbers and make the middle pins look disconnected. The planner can extend each pin by two grid steps before joining the four visible branches to a common trunk.
+
+[Quick start](QUICKSTART.md#english) · [What's new in v1.0.0](#whats-new-in-v100) · [Layout and routing examples](QUICKSTART.md#schematic-layout-and-routing)
+
+This is an unofficial integration that runs locally with NI Multisim.
 
 ## Installation
 
@@ -26,27 +32,28 @@ The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Install the new release a
 
 ## What's new in v1.0.0
 
-- Adaptive layout planning budgets search time by circuit complexity, considers shared trunks, feedback and pin clearance, and checks terminal groups after applying a plan.
+### Whole-sheet placement and routing
 
-- Build a blank managed sheet from parts and nets with `native_build_circuit`. The gateway packs 74LS00N gates, assigns switch keys and checks connectivity. Use `auto_layout=false` to preserve manual placement on first save.
-- Watch internal pins with `native_verify_sequence` on a stopped managed copy. The gateway restores the original diagram after sampling. Refresh handles afterwards.
-- Measure a transient oscillator waveform with `native_measure_oscillation`. Use a pin with a verifiable netlist mapping or an explicit voltage vector.
-- Place XLV and XSC instruments on managed copies. Recover work from stage checkpoints. Instrument placement alone does not confirm playback.
+| Problem | How the planner handles it |
+| --- | --- |
+| Four indicators sit in reverse pin order, crossing the output wires | Compare pin order and component positions before wiring. Try swapping indicators while keeping locked parts in place. |
+| Clock and reset lines fan out into several long runs | Look for shared routes, combine adjacent branches on the same net and mark splits with native Multisim junctions. |
+| A feedback wire loops around a group of gates | Compare gate orientations, return paths and branch points. Try moving a group together or rerouting the wires alone. |
+| Tied inputs obscure pin numbers | Leave room for outward leads. A slightly longer route can win on readability, crossings, spacing and bends. |
+| Fixing one wire creates a new overlap or detour | Reroute nearby wires that cross, overlap or run too close together, then check the entire sheet. |
 
-### What's new in v0.9.0
+### Building and reviewing a schematic
 
-- New sheets and working copies show symbol pin names and footprint pin numbers by default. Set `show_pins=false` to keep the original settings. Global Multisim preferences stay unchanged.
-- Place gates A through D in one 74LS00N package, check physical pin numbers and preview local analog ground connections.
-- Compare direct and reset startup one beat at a time in F5. Sweep RLC values and measure period, frequency and duty cycle from transient voltage traces.
-- Initial layout planning compares pin order, wire crossings and page bounds. After a numeric analysis crash, the gateway attempts to recover its own isolated copy.
+- **Submit parts and nets together.** On a blank managed sheet, `native_build_circuit` packs NAND gates into shared 74LS00N packages, assigns unique switch keys, places parts, routes wires and checks connectivity. Regular batch builds also try layout improvements on first save. Set `auto_layout=false` to preserve manual placement.
+- **Let the planner manage search time.** `native_plan_sheet_layout` adjusts its budget to circuit complexity and stops early after repeated attempts yield no improvement. The default response shows the recommended plan, before-and-after metrics and the next action. Use `include_details=true` to inspect candidate routes.
+- **Preview before applying.** Lock parts with `fixed_refs` and highlight proposed wiring changes with `preview_image=true`. After applying, check pin-to-net assignments and use `native_check_layout(review_image=true)` to inspect the native drawing, collisions and pin approach directions. Skip layout when checking function alone.
+- **Resume after a disconnect.** Unapplied whole-sheet plans marked `reopen_same_source` can be recomputed from the same file. The source, drawing and operation summary must match before applying. This cannot recover unsaved manual edits. See [layout and routing](QUICKSTART.md#schematic-layout-and-routing).
 
-Reconnect the MCP client after upgrading. Custom Speaker panels still require manual playback. See the [lab guide](QUICKSTART.md#lab-workflows).
+### Simulation and troubleshooting
 
-## Schematic routing
-
-- **Plan placement from pin connections.** Whole-sheet planning can infer component groups from native connectivity or use groups and locked positions you specify. It compares placements and routing corridors to reduce bends, crossings, and tight parallel runs.
-- **Share a trunk within a net.** New wires and native branch junctions can be created in one edit. For existing circuits, local rerouting can include neighboring wires that cross, overlap, or run too close for long stretches.
-- **Preview and verify the edit.** Compare candidates on one working copy, then verify pin-to-net assignments and check for collisions after applying a plan. Export before-and-after images at the same scale when needed. See [schematic layout and routing](QUICKSTART.md#schematic-layout-and-routing).
+- **Which step failed?** Use `native_verify_sequence` to watch internal pins alongside the lights, identify the first mismatch and inspect sampling gaps and observed transitions. The gateway restores the drawing after temporary probing. Refresh component handles afterwards.
+- **What frequency does the 555 produce?** `native_measure_oscillation` uses an estimated period to configure transient analysis, then measures period, frequency and high duty cycle from the simulated waveform. Specify a voltage vector or a pin with an unambiguous netlist mapping.
+- **Instruments and recovery.** Place XLV speakers and XSC oscilloscopes. The custom XLV panel requires manual playback. Placement alone cannot confirm sound. Builds support stage snapshots, and the gateway attempts to reopen its isolated copy after a numerical analysis crash. See the [lab guide](QUICKSTART.md#lab-workflows).
 
 ## Native editing and simulation
 
@@ -61,13 +68,11 @@ Reconnect the MCP client after upgrading. Custom Speaker panels still require ma
 - The routing planner compares a finite set of candidates. Review the result on a working copy, paying particular attention to feedback loops, power rails, and manually routed areas.
 - COM numerical analysis uses the Windows automation interface. Logic checks on saved COM cases are intended for combinational circuits with held inputs. Native and COM run in separate processes behind one stdio MCP connection.
 
-## Documentation and upstream projects
+## Source installation and documentation
 
 You can also run `./install.ps1` from source in PowerShell, then add the generated stdio configuration to your MCP client. [QUICKSTART.md](QUICKSTART.md#english) covers requirements, diagnostics, and verification. [AGENTS.md](AGENTS.md) covers circuit checks and protecting the original design.
 
 DeepSeek Harness can connect to the local gateway through the adapter in this repository. See the [Harness adapter setup](integrations/deepseek-harness/README.md#english).
-
-[Multisim Native MCP v0.5.2](https://github.com/y-wi/multisim-native-mcp/tree/v0.5.2) provides native editing, checks, and simulation. [Multisim MCP v1.3.1](https://github.com/yxy050208/multisim-mcp/tree/v1.3.1) provides COM numerical analysis. This project adds whole-sheet layout and routing, row-by-row interactive truth-table checks, and a same-file handoff.
 
 ## License
 
