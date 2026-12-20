@@ -2,11 +2,11 @@
 
 [简体中文](README.md) · **English**
 
-multisim-mcp is an unofficial MCP server that lets AI assistants create `.ms14` projects you can edit and simulate in your local installation of NI Multisim.
+**multisim-mcp specializes in automatic placement and routing for complex schematics.** Its planner coordinates component positions and wire paths across the entire sheet, grouping branches on shared trunks to reduce crossings and detours while keeping closely spaced pins easy to trace.
 
-The assistant specifies the components and connections, and **the built-in planner handles placement and routing across the entire schematic** down to individual component positions and wire bends.
+This unofficial MCP server lets AI assistants create `.ms14` projects you can edit and simulate in your local installation of NI Multisim.
 
-[Quick start](QUICKSTART.md#english) · [What's new in v1.0.0](#whats-new-in-v100) · [Layout and routing examples](QUICKSTART.md#schematic-layout-and-routing)
+[Quick start](QUICKSTART.md#english)
 
 ## Key features
 
