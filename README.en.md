@@ -2,9 +2,9 @@
 
 [简体中文](README.md) · **English**
 
-**multisim-mcp specializes in automatic placement and routing for complex schematics.** Its planner coordinates component positions and wire paths across the entire sheet, grouping branches on shared trunks to reduce crossings and detours while keeping closely spaced pins easy to trace.
+**Use natural language to ask AI to draw schematics, run circuit simulations and verify results in NI Multisim. The resulting `.ms14` projects are ready to edit and run.**
 
-This unofficial MCP server lets AI assistants create `.ms14` projects you can edit and simulate in your local installation of NI Multisim.
+The project focuses on **automatic placement and routing**. A built-in whole-sheet planner and adaptive routing algorithms consider component placement, signal flow and pin positions to reduce wire crossings, overlaps and unnecessary bends. This helps keep complex schematics readable while relying less on the AI model’s spatial reasoning.
 
 [Quick start](QUICKSTART.md#english)
 
