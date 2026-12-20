@@ -23,7 +23,7 @@ The project focuses on **automatic placement and routing**. A built-in whole-she
 On Windows with activated Multisim 14.3 Patch 3, 64-bit Python 3.11+, 32-bit CPython 3.12, and Node.js 20+, run:
 
 ```powershell
-npm install --global https://github.com/Arthyra/multisim-mcp/releases/download/v1.0.0/multisim-mcp-1.0.0.tgz
+npm install -g multisim-mcp
 multisim-mcp.cmd install
 multisim-mcp.cmd --doctor
 ```
@@ -34,7 +34,7 @@ Add this stdio configuration to your MCP client (Windows):
 {"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","multisim-mcp.cmd"]}}}
 ```
 
-The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. Install the new release archive, run `multisim-mcp.cmd update` and reconnect the client to upgrade. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
+The gateway defaults to `%LOCALAPPDATA%\multisim-mcp`. To upgrade, run `npm install -g multisim-mcp@latest`, then `multisim-mcp.cmd update`, and reconnect your MCP client. You can also use the generated `multisim.client.toml`. Pass `-Python64`, `-Python32`, or `-MultisimPath` for custom interpreter or Multisim paths. DeepSeek Harness users can also install [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp) and set `installDir` to the gateway directory.
 
 ## What's new in v1.0.0
 

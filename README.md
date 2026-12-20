@@ -23,7 +23,7 @@
 在已安装并激活 Multisim 14.3 Patch 3、64 位 Python 3.11+、32 位 CPython 3.12 和 Node.js 20+ 的 Windows 上运行：
 
 ```powershell
-npm install --global https://github.com/Arthyra/multisim-mcp/releases/download/v1.0.0/multisim-mcp-1.0.0.tgz
+npm install -g multisim-mcp
 multisim-mcp.cmd install
 multisim-mcp.cmd --doctor
 ```
@@ -34,7 +34,7 @@ multisim-mcp.cmd --doctor
 {"mcpServers":{"multisim":{"command":"cmd.exe","args":["/d","/c","multisim-mcp.cmd"]}}}
 ```
 
-网关默认安装到 `%LOCALAPPDATA%\multisim-mcp`。升级时先安装新版发布附件，再运行 `multisim-mcp.cmd update`，重连客户端。也可使用安装器生成的 `multisim.client.toml`。自定义解释器或 Multisim 目录可通过 `-Python64`、`-Python32`、`-MultisimPath` 指定。DeepSeek Harness 用户可另外安装 [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp)，将 `installDir` 设置为网关目录。
+网关默认安装到 `%LOCALAPPDATA%\multisim-mcp`。升级时先运行 `npm install -g multisim-mcp@latest`，再运行 `multisim-mcp.cmd update`，最后重新连接 MCP 客户端。也可使用安装器生成的 `multisim.client.toml`。自定义解释器或 Multisim 目录可通过 `-Python64`、`-Python32`、`-MultisimPath` 指定。DeepSeek Harness 用户可另外安装 [dsh-multisim-mcp](https://www.npmjs.com/package/dsh-multisim-mcp)，将 `installDir` 设置为网关目录。
 
 ## v1.0.0 更新
 
