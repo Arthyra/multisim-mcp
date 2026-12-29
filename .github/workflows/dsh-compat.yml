@@ -1,12 +1,10 @@
 name: DeepSeek Harness compatibility
 
 on:
-  schedule:
-    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       dsh_version:
-        description: 'Exact Harness version to test (defaults to npm latest)'
+        description: 'Leave blank for the supported baseline, or enter latest or an exact Harness version'
         type: string
       repair:
         description: 'Request an automatic patch if the candidate fails'
@@ -51,6 +49,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $version = $env:REQUESTED_VERSION
           if (-not $version) {
+            $version = $env:DSH_BASELINE
+          } elseif ($version -eq 'latest') {
             $version = npm view @deepseek-ai/dsh dist-tags.latest --registry=https://registry.npmjs.org
           }
           if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
@@ -58,19 +58,13 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
           "Testing Harness $version (known baseline: $env:DSH_BASELINE)." >> $env:GITHUB_STEP_SUMMARY
-          if ($version -eq $env:DSH_BASELINE -and $env:GITHUB_EVENT_NAME -eq 'schedule') {
-            'No new Harness release.' >> $env:GITHUB_STEP_SUMMARY
-            'unchanged=true' >> $env:GITHUB_OUTPUT
-          }
 
       - uses: actions/setup-python@v6
-        if: steps.release.outputs.unchanged != 'true'
         with:
           python-version: '3.13'
           architecture: x64
 
       - name: Build smoke test installation
-        if: steps.release.outputs.unchanged != 'true'
         run: |
           $root = Join-Path $env:RUNNER_TEMP 'dsh-compat'
           ./.github/scripts/dsh-compat.ps1 -Root $root -PrepareGateway
@@ -78,7 +72,6 @@ jobs:
           "DSH_COMPAT_ROOT=$root" >> $env:GITHUB_ENV
 
       - name: Install Harness packages
-        if: steps.release.outputs.unchanged != 'true'
         env:
           DSH_TARGET: ${{ steps.release.outputs.version }}
         run: |
@@ -88,7 +81,6 @@ jobs:
           }
 
       - name: Test known Harness baseline
-        if: steps.release.outputs.unchanged != 'true'
         run: ./.github/scripts/dsh-compat.ps1 -Root $env:DSH_COMPAT_ROOT -Version $env:DSH_BASELINE
 
       - name: Test candidate Harness
@@ -112,8 +104,7 @@ jobs:
     needs: compatibility
     if: >-
       always() && github.ref == 'refs/heads/main' && vars.DSH_ECS_REPAIR == 'enabled' &&
-      (inputs.probe_ecs || (needs.compatibility.outputs.candidate_failed == 'true' &&
-      (github.event_name == 'schedule' || inputs.repair)))
+      (inputs.probe_ecs || (inputs.repair && needs.compatibility.outputs.candidate_failed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
